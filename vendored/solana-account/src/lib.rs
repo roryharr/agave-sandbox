@@ -104,7 +104,7 @@ pub struct AccountSharedData {
     /// lamports in the account
     lamports: u64,
     /// data held in this account
-    data: Arc<Vec<u8>>,
+    data: AccountData,
     /// the program that owns this account. If executable, the program that loads this account.
     owner: Pubkey,
     /// this account's data contains a loaded program (and is now read-only)
@@ -115,4 +115,17 @@ pub struct AccountSharedData {
     /// `u64::MAX` is the rent-exempt marker. Every constructor that does not
     /// take an explicit value, including `Default`, sets this to `u64::MAX`.
     rent_epoch: Epoch,
+}
+
+/// The data held in an [`AccountSharedData`].
+///
+/// Opaque handle to the account's data bytes. Cloning is O(1): clones share
+/// the underlying bytes. Mutating methods copy the bytes first if they are
+/// shared (copy-on-write).
+#[cfg_attr(feature = "stable-abi", derive(AbiExample, StableAbi, StableAbiSample))]
+#[cfg_attr(feature = "wincode", derive(wincode::SchemaRead, wincode::SchemaWrite))]
+#[derive(PartialEq, Eq, Clone, Default)]
+#[repr(transparent)]
+pub struct AccountData {
+    data: Arc<Vec<u8>>,
 }

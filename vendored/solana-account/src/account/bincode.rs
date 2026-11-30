@@ -5,7 +5,7 @@ use {
     bincode::Options,
     solana_clock::Epoch,
     solana_pubkey::Pubkey,
-    std::{cell::RefCell, sync::Arc},
+    std::cell::RefCell,
 };
 
 fn shared_deserialize_data<T: serde::de::DeserializeOwned, U: ReadableAccount>(
@@ -83,12 +83,7 @@ impl AccountSharedData {
         owner: &Pubkey,
     ) -> Result<Self, bincode::Error> {
         let data = bincode::serialize(state)?;
-        Ok(Self::new_with_shared_data(
-            lamports,
-            Arc::new(data),
-            owner,
-            false,
-        ))
+        Ok(Self::new_with_shared_data(lamports, data, owner, false))
     }
     pub fn new_ref_data<T: serde::Serialize>(
         lamports: u64,

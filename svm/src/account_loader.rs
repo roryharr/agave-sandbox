@@ -2505,20 +2505,24 @@ mod tests {
         let actual_hit_account = account_loader.loaded_accounts.get(&hit_address);
 
         assert_eq!(actual_hit_account.unwrap(), &expected_hit_account);
-        assert!(Arc::ptr_eq(
-            &actual_hit_account.unwrap().data_clone(),
-            &expected_hit_account.data_clone()
-        ));
+        assert!(
+            actual_hit_account
+                .unwrap()
+                .data_clone()
+                .ptr_eq(&expected_hit_account.data_clone())
+        );
 
         // reload doesn't affect this
         account_loader.load_account(&hit_address);
         let actual_hit_account = account_loader.loaded_accounts.get(&hit_address);
 
         assert_eq!(actual_hit_account.unwrap(), &expected_hit_account);
-        assert!(Arc::ptr_eq(
-            &actual_hit_account.unwrap().data_clone(),
-            &expected_hit_account.data_clone()
-        ));
+        assert!(
+            actual_hit_account
+                .unwrap()
+                .data_clone()
+                .ptr_eq(&expected_hit_account.data_clone())
+        );
 
         // load misses accounts-db, placeholder is inserted
         account_loader.load_account(&miss_address);
@@ -2528,19 +2532,22 @@ mod tests {
             .unwrap()
             .clone();
 
-        assert!(!Arc::ptr_eq(
-            &expected_miss_account.data_clone(),
-            &expected_hit_account.data_clone()
-        ));
+        assert!(
+            !expected_miss_account
+                .data_clone()
+                .ptr_eq(&expected_hit_account.data_clone())
+        );
 
         // reload keeps the same placeholder
         account_loader.load_account(&miss_address);
         let actual_miss_account = account_loader.loaded_accounts.get(&miss_address);
 
         assert_eq!(actual_miss_account, Some(&expected_miss_account));
-        assert!(Arc::ptr_eq(
-            &actual_miss_account.unwrap().data_clone(),
-            &expected_miss_account.data_clone()
-        ));
+        assert!(
+            actual_miss_account
+                .unwrap()
+                .data_clone()
+                .ptr_eq(&expected_miss_account.data_clone())
+        );
     }
 }

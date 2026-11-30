@@ -3,16 +3,17 @@
 #[cfg(feature = "dev-context-only-utils")]
 use qualifier_attr::qualifiers;
 use {
-    crate::{Account, AccountSharedData},
+    crate::{Account, AccountData, AccountSharedData},
     solana_account_info::{debug_account_data::*, AccountInfo},
     solana_clock::Epoch,
     solana_instruction_error::LamportsError,
     solana_pubkey::Pubkey,
-    std::{cell::RefCell, fmt, mem::MaybeUninit, ops::Deref, ptr, rc::Rc, sync::Arc},
+    std::{cell::RefCell, fmt, mem::MaybeUninit, ops::Deref, rc::Rc},
 };
 
 #[cfg(feature = "bincode")]
 mod bincode;
+mod data;
 
 // NOTE: the wincode codec surface is not a peer of the bincode module above. Instead of
 // duplicating the inherent `new_data`/`serialize_data`/... methods, wincode is exposed
@@ -37,11 +38,10 @@ pub fn accounts_equal<T: ReadableAccount, U: ReadableAccount>(me: &T, other: &U)
 }
 
 impl From<AccountSharedData> for Account {
-    fn from(mut other: AccountSharedData) -> Self {
-        let account_data = Arc::make_mut(&mut other.data);
+    fn from(other: AccountSharedData) -> Self {
         Self {
             lamports: other.lamports,
-            data: std::mem::take(account_data),
+            data: other.data.into_vec(),
             owner: other.owner,
             executable: other.executable,
             rent_epoch: other.rent_epoch,
@@ -53,7 +53,7 @@ impl From<Account> for AccountSharedData {
     fn from(other: Account) -> Self {
         Self {
             lamports: other.lamports,
-            data: Arc::new(other.data),
+            data: AccountData::from(other.data),
             owner: other.owner,
             executable: other.executable,
             rent_epoch: other.rent_epoch,
@@ -77,7 +77,7 @@ impl Default for AccountSharedData {
     fn default() -> Self {
         Self {
             lamports: 0,
-            data: Arc::default(),
+            data: AccountData::default(),
             owner: Pubkey::default(),
             executable: false,
             rent_epoch: Epoch::MAX,
@@ -191,7 +191,7 @@ impl WritableAccount for AccountSharedData {
         self.lamports = lamports;
     }
     fn data_as_mut_slice(&mut self) -> &mut [u8] {
-        &mut self.data_mut()[..]
+        self.data.as_mut_slice()
     }
     fn set_owner(&mut self, owner: Pubkey) {
         self.owner = owner;
@@ -212,7 +212,7 @@ impl ReadableAccount for AccountSharedData {
         self.lamports
     }
     fn data(&self) -> &[u8] {
-        &self.data
+        self.data.as_slice()
     }
     fn owner(&self) -> &Pubkey {
         &self.owner
@@ -308,85 +308,41 @@ impl Account {
 
 impl AccountSharedData {
     pub fn is_shared(&self) -> bool {
-        Arc::strong_count(&self.data) > 1
+        self.data.is_shared()
     }
 
     pub fn reserve(&mut self, additional: usize) {
-        if let Some(data) = Arc::get_mut(&mut self.data) {
-            data.reserve(additional)
-        } else {
-            let mut data = Vec::with_capacity(self.data.len().saturating_add(additional));
-            data.extend_from_slice(&self.data);
-            self.data = Arc::new(data);
-        }
+        self.data.reserve(additional)
     }
 
     pub fn capacity(&self) -> usize {
         self.data.capacity()
     }
 
-    pub fn data_clone(&self) -> Arc<Vec<u8>> {
-        Arc::clone(&self.data)
-    }
-
-    fn data_mut(&mut self) -> &mut Vec<u8> {
-        Arc::make_mut(&mut self.data)
+    pub fn data_clone(&self) -> AccountData {
+        self.data.clone()
     }
 
     pub fn resize(&mut self, new_len: usize, value: u8) {
-        self.data_mut().resize(new_len, value)
+        self.data.resize(new_len, value)
     }
 
     pub fn extend_from_slice(&mut self, data: &[u8]) {
-        self.data_mut().extend_from_slice(data)
+        self.data.extend_from_slice(data)
     }
 
     pub fn set_data_from_slice(&mut self, new_data: &[u8]) {
-        // If the buffer isn't shared, we're going to memcpy in place.
-        let Some(data) = Arc::get_mut(&mut self.data) else {
-            // If the buffer is shared, the cheapest thing to do is to clone the
-            // incoming slice and replace the buffer.
-            return self.set_data(new_data.to_vec());
-        };
-
-        let new_len = new_data.len();
-
-        // Reserve additional capacity if needed. Here we make the assumption
-        // that growing the current buffer is cheaper than doing a whole new
-        // allocation to make `new_data` owned.
-        //
-        // This assumption holds true during CPI, especially when the account
-        // size doesn't change but the account is only changed in place. And
-        // it's also true when the account is grown by a small margin (the
-        // realloc limit is quite low), in which case the allocator can just
-        // update the allocation metadata without moving.
-        //
-        // Shrinking and copying in place is always faster than making
-        // `new_data` owned, since shrinking boils down to updating the Vec's
-        // length.
-
-        data.reserve(new_len.saturating_sub(data.len()));
-
-        // Safety:
-        // We just reserved enough capacity. We set data::len to 0 to avoid
-        // possible UB on panic (dropping uninitialized elements), do the copy,
-        // finally set the new length once everything is initialized.
-        #[allow(clippy::uninit_vec)]
-        // this is a false positive, the lint doesn't currently special case set_len(0)
-        unsafe {
-            data.set_len(0);
-            ptr::copy_nonoverlapping(new_data.as_ptr(), data.as_mut_ptr(), new_len);
-            data.set_len(new_len);
-        };
+        self.data.set_data_from_slice(new_data)
     }
 
+    #[cfg(any(test, feature = "dev-context-only-utils"))]
     #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     fn set_data(&mut self, data: Vec<u8>) {
-        self.data = Arc::new(data);
+        self.data = AccountData::from(data);
     }
 
     pub fn spare_data_capacity_mut(&mut self) -> &mut [MaybeUninit<u8>] {
-        self.data_mut().spare_capacity_mut()
+        self.data.spare_capacity_mut()
     }
 
     #[deprecated(
@@ -396,7 +352,7 @@ impl AccountSharedData {
     pub fn new(lamports: u64, space: usize, owner: &Pubkey) -> Self {
         AccountSharedData {
             lamports,
-            data: Arc::new(vec![0u8; space]),
+            data: AccountData::from(vec![0u8; space]),
             owner: *owner,
             executable: false,
             rent_epoch: Epoch::MAX,
@@ -406,12 +362,12 @@ impl AccountSharedData {
     /// the buffer. Avoids the zero-fill allocation of [`AccountSharedData::new`] followed
     /// by a separate write when the caller already has the bytes.
     ///
-    /// To reuse an existing `Arc` buffer, or to set `executable`, use
+    /// To reuse an existing shared buffer, or to set `executable`, use
     /// [`AccountSharedData::new_with_shared_data`].
     pub fn new_with_data(lamports: u64, data: Vec<u8>, owner: &Pubkey) -> Self {
         AccountSharedData {
             lamports,
-            data: Arc::new(data),
+            data: AccountData::from(data),
             owner: *owner,
             executable: false,
             rent_epoch: Epoch::MAX,
@@ -421,7 +377,7 @@ impl AccountSharedData {
     pub fn empty(lamports: u64, owner: &Pubkey) -> Self {
         AccountSharedData {
             lamports,
-            data: Arc::new(Vec::new()),
+            data: AccountData::default(),
             owner: *owner,
             executable: false,
             rent_epoch: Epoch::MAX,
@@ -439,7 +395,7 @@ impl AccountSharedData {
     pub fn new_rent_epoch(lamports: u64, space: usize, owner: &Pubkey, rent_epoch: Epoch) -> Self {
         AccountSharedData {
             lamports,
-            data: Arc::new(vec![0; space]),
+            data: AccountData::from(vec![0; space]),
             owner: *owner,
             executable: false,
             rent_epoch,
@@ -448,13 +404,13 @@ impl AccountSharedData {
     /// Construct an `AccountSharedData` around an existing shared `data` buffer.
     pub fn new_with_shared_data(
         lamports: u64,
-        data: Arc<Vec<u8>>,
+        data: impl Into<AccountData>,
         owner: &Pubkey,
         executable: bool,
     ) -> AccountSharedData {
         AccountSharedData {
             lamports,
-            data,
+            data: data.into(),
             owner: *owner,
             executable,
             rent_epoch: Epoch::MAX,
@@ -463,14 +419,14 @@ impl AccountSharedData {
     #[deprecated(since = "5.3.0", note = "Use `new_with_shared_data` instead")]
     pub fn create_from_existing_shared_data(
         lamports: u64,
-        data: Arc<Vec<u8>>,
+        data: impl Into<AccountData>,
         owner: Pubkey,
         executable: bool,
         rent_epoch: Epoch,
     ) -> AccountSharedData {
         AccountSharedData {
             lamports,
-            data,
+            data: data.into(),
             owner,
             executable,
             rent_epoch,
@@ -581,7 +537,7 @@ pub mod tests {
             Epoch::MAX
         );
         assert_eq!(
-            AccountSharedData::new_with_shared_data(1, Arc::new(vec![1]), &key, true).rent_epoch(),
+            AccountSharedData::new_with_shared_data(1, vec![1], &key, true).rent_epoch(),
             Epoch::MAX
         );
 
@@ -600,15 +556,15 @@ pub mod tests {
     #[test]
     fn test_account_shared_data_new_with_shared_data() {
         let key = Pubkey::new_unique();
-        let data = Arc::new(vec![1, 2, 3]);
-        let account = AccountSharedData::new_with_shared_data(7, Arc::clone(&data), &key, true);
+        let data = AccountData::from(vec![1, 2, 3]);
+        let account = AccountSharedData::new_with_shared_data(7, data.clone(), &key, true);
         assert_eq!(account.lamports(), 7);
         assert_eq!(account.owner(), &key);
         assert_eq!(account.data(), &[1, 2, 3]);
         assert!(account.executable());
         assert_eq!(account.rent_epoch(), Epoch::MAX);
         assert!(account.is_shared());
-        assert!(Arc::ptr_eq(&account.data_clone(), &data));
+        assert!(account.data_clone().ptr_eq(&data));
     }
 
     #[test]
@@ -848,7 +804,7 @@ pub mod tests {
                         account1.data[0] += 1;
                     } else if pass == 1 {
                         account_expected.data[0] += 1;
-                        account2.data_as_mut_slice()[0] = account2.data[0] + 1;
+                        account2.data_as_mut_slice()[0] = account2.data()[0] + 1;
                     } else if pass == 2 {
                         account1.data_as_mut_slice()[0] = account1.data[0] + 1;
                     } else if pass == 3 {

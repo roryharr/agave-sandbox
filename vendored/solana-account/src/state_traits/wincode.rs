@@ -7,10 +7,11 @@
 //! and construction (`new_data`/`new_data_with_space`).
 
 use {
-    crate::{Account, AccountSharedData, ReadableAccount, WincodeConfig, WINCODE_CONFIG},
+    crate::{
+        Account, AccountData, AccountSharedData, ReadableAccount, WincodeConfig, WINCODE_CONFIG,
+    },
     solana_instruction_error::InstructionError,
     solana_pubkey::Pubkey,
-    std::sync::Arc,
     wincode::{SchemaRead, SchemaWrite, WriteError, WriteResult},
 };
 
@@ -99,14 +100,14 @@ impl AccountSharedData {
     where
         T: SchemaWrite<WincodeConfig, Src = T>,
     {
-        if let Some(data) = Arc::get_mut(&mut self.data) {
+        if let Some(data) = self.data.get_mut() {
             return serialize_state_into(data, state);
         }
         let len = self.data.len();
         let mut data = serialize_bounded(state, len, cow_capacity.max(len))
             .map_err(write_error_to_instruction_error)?;
-        data.extend_from_slice(&self.data[data.len()..]);
-        self.data = Arc::new(data);
+        data.extend_from_slice(&self.data.as_slice()[data.len()..]);
+        self.data = AccountData::from(data);
         Ok(())
     }
 }
