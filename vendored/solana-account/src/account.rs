@@ -14,8 +14,11 @@ use {
 #[cfg(feature = "bincode")]
 mod bincode;
 pub(crate) mod data;
+#[cfg(target_os = "linux")]
+mod gather;
+mod write;
 
-pub use data::DataChunks;
+pub use {data::DataChunks, write::AccountDataWrite};
 
 // NOTE: the wincode codec surface is not a peer of the bincode module above. Instead of
 // duplicating the inherent `new_data`/`serialize_data`/... methods, wincode is exposed

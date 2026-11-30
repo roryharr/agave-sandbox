@@ -30,31 +30,38 @@ pub(crate) enum Repr {
 /// Ordered segments whose concatenation is the account data.
 pub(crate) struct SegmentList {
     /// Non-empty segments; their lengths sum to `len`.
-    segments: Vec<Segment>,
-    len: usize,
+    pub(crate) segments: Vec<Segment>,
+    pub(crate) len: usize,
     /// Lazily materialized contiguous copy, for callers that need one slice.
-    contiguous: OnceLock<Box<[u8]>>,
+    pub(crate) contiguous: OnceLock<Box<[u8]>>,
 }
 
 /// A byte range into a shared source.
 #[derive(Clone, Debug)]
-struct Segment {
-    source: SegmentSource,
-    offset: usize,
-    len: usize,
+pub(crate) struct Segment {
+    pub(crate) source: SegmentSource,
+    pub(crate) offset: usize,
+    pub(crate) len: usize,
 }
 
 /// Backing bytes shared by segments, potentially across many [`AccountData`]s.
 #[derive(Clone, Debug)]
-enum SegmentSource {
+pub(crate) enum SegmentSource {
+    /// Plain heap bytes: readable but not gather-mappable. Only built by
+    /// the dev-context test constructor today.
     #[cfg_attr(not(feature = "dev-context-only-utils"), allow(dead_code))]
     Owned(Arc<Vec<u8>>),
+    /// Memfd-backed and page-aligned: mappable into a kernel-COW gather.
+    #[cfg(target_os = "linux")]
+    Memfd(Arc<super::gather::MemfdSource>),
 }
 
 impl Segment {
     fn as_slice(&self) -> &[u8] {
         match &self.source {
             SegmentSource::Owned(bytes) => &bytes[self.offset..self.offset + self.len],
+            #[cfg(target_os = "linux")]
+            SegmentSource::Memfd(source) => &source.as_slice()[self.offset..self.offset + self.len],
         }
     }
 }
@@ -138,7 +145,7 @@ impl AccountData {
         }
     }
 
-    fn to_contiguous_vec(&self, additional_capacity: usize) -> Vec<u8> {
+    pub(crate) fn to_contiguous_vec(&self, additional_capacity: usize) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(self.len().saturating_add(additional_capacity));
         for chunk in self.data_chunks() {
             bytes.extend_from_slice(chunk);

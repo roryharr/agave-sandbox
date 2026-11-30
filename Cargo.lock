@@ -7009,6 +7009,7 @@ name = "solana-account"
 version = "5.4.0"
 dependencies = [
  "bincode",
+ "libc",
  "qualifier_attr",
  "serde",
  "serde_bytes",

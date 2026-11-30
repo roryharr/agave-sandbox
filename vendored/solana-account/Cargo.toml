@@ -141,3 +141,6 @@ check-cfg = [
     'cfg(target_os, values("solana"))',
     'cfg(feature, values("frozen-abi", "no-entrypoint"))',
 ]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
