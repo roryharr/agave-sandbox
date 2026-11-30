@@ -15,6 +15,8 @@ use {
 mod bincode;
 mod data;
 
+pub use data::DataChunks;
+
 // NOTE: the wincode codec surface is not a peer of the bincode module above. Instead of
 // duplicating the inherent `new_data`/`serialize_data`/... methods, wincode is exposed
 // solely through the `state_traits::StateMutWincode` trait (read, write, and construct).
@@ -120,6 +122,15 @@ pub trait WritableAccount: ReadableAccount {
 pub trait ReadableAccount: Sized {
     fn lamports(&self) -> u64;
     fn data(&self) -> &[u8];
+    /// The length of the account data, without requiring it to be contiguous.
+    fn data_len(&self) -> usize {
+        self.data().len()
+    }
+    /// Iterates the account data as contiguous chunks whose concatenation is
+    /// `data()`, without requiring the whole range to be contiguous.
+    fn data_chunks(&self) -> DataChunks<'_> {
+        DataChunks::single(self.data())
+    }
     fn owner(&self) -> &Pubkey;
     fn executable(&self) -> bool;
     fn rent_epoch(&self) -> Epoch;
@@ -135,6 +146,12 @@ where
     }
     fn data(&self) -> &[u8] {
         self.deref().data()
+    }
+    fn data_len(&self) -> usize {
+        self.deref().data_len()
+    }
+    fn data_chunks(&self) -> DataChunks<'_> {
+        self.deref().data_chunks()
     }
     fn owner(&self) -> &Pubkey {
         self.deref().owner()
@@ -213,6 +230,12 @@ impl ReadableAccount for AccountSharedData {
     }
     fn data(&self) -> &[u8] {
         self.data.as_slice()
+    }
+    fn data_len(&self) -> usize {
+        self.data.len()
+    }
+    fn data_chunks(&self) -> DataChunks<'_> {
+        self.data.data_chunks()
     }
     fn owner(&self) -> &Pubkey {
         &self.owner

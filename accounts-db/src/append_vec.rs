@@ -1013,19 +1013,12 @@ impl AppendVec {
         let mut offsets = Vec::with_capacity(offsets_len);
         for i in 0..len {
             let appended = accounts.account_default_if_zero_lamport(i, |account| {
-                let stored_size = Self::calculate_stored_size(account.data().len()) as FileOffset;
+                let stored_size = Self::calculate_stored_size(account.data_len()) as FileOffset;
                 if offset + stored_size > self.file_size {
                     return false;
                 }
                 appender
-                    .write_account(&StoredAccountInfo {
-                        pubkey: account.pubkey(),
-                        lamports: account.lamports(),
-                        owner: account.owner(),
-                        data: account.data(),
-                        executable: account.executable(),
-                        rent_epoch: account.rent_epoch(),
-                    })
+                    .write_account(account.pubkey(), &account)
                     .expect("must append data to append_vec");
                 offsets.push(offset);
                 offset += stored_size;
@@ -1124,7 +1117,11 @@ impl<W: io::Write> AppendVecAccountWriter<W> {
     }
 
     /// Writes `account`, including its alignment padding.
-    pub(crate) fn write_account(&mut self, account: &StoredAccountInfo<'_>) -> io::Result<()> {
+    pub(crate) fn write_account(
+        &mut self,
+        pubkey: &Pubkey,
+        account: &impl ReadableAccount,
+    ) -> io::Result<()> {
         const DATA_LEN_RANGE: Range<usize> = const {
             let start = offset_of!(StoredMeta, data_len);
             Range {
@@ -1166,21 +1163,26 @@ impl<W: io::Write> AppendVecAccountWriter<W> {
         // zero-initialize the whole StoredMeta/AccountMeta to handle the unused fields
         let mut meta_buf = [0u8; STORE_META_OVERHEAD];
 
-        meta_buf[DATA_LEN_RANGE].copy_from_slice(&(account.data.len() as u64).to_le_bytes());
-        meta_buf[PUBKEY_RANGE].copy_from_slice(account.pubkey.as_ref());
-        meta_buf[LAMPORTS_RANGE].copy_from_slice(&account.lamports.to_le_bytes());
-        meta_buf[RENT_EPOCH_RANGE].copy_from_slice(&account.rent_epoch.to_le_bytes());
-        meta_buf[OWNER_RANGE].copy_from_slice(account.owner.as_ref());
-        meta_buf[EXECUTABLE_OFFSET] = u8::from(account.executable);
+        let data_len = account.data_len();
+        meta_buf[DATA_LEN_RANGE].copy_from_slice(&(data_len as u64).to_le_bytes());
+        meta_buf[PUBKEY_RANGE].copy_from_slice(pubkey.as_ref());
+        meta_buf[LAMPORTS_RANGE].copy_from_slice(&account.lamports().to_le_bytes());
+        meta_buf[RENT_EPOCH_RANGE].copy_from_slice(&account.rent_epoch().to_le_bytes());
+        meta_buf[OWNER_RANGE].copy_from_slice(account.owner().as_ref());
+        meta_buf[EXECUTABLE_OFFSET] = u8::from(account.executable());
 
         self.output.write_all(&meta_buf)?;
-        self.output.write_all(account.data)?;
+        // chunk by chunk, so a chunked underlying representation doesn't have
+        // to materialize a contiguous slice
+        for chunk in account.data_chunks() {
+            self.output.write_all(chunk)?;
+        }
 
         // all accounts in an append vec are padded for alignment
         let unaligned_stored_size =
             // SAFETY: account is <= 10 MiB, so cannot overflow
-            AppendVec::calculate_unaligned_stored_size_checked(account.data.len()).unwrap();
-        let stored_size = AppendVec::calculate_stored_size(account.data.len());
+            AppendVec::calculate_unaligned_stored_size_checked(data_len).unwrap();
+        let stored_size = AppendVec::calculate_stored_size(data_len);
         self.output.write_all(
             &[0; APPEND_VEC_OFFSET_ALIGNMENT as usize][..stored_size - unaligned_stored_size],
         )

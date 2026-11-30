@@ -78,7 +78,7 @@ use {
     rand::{Rng, rng},
     rayon::{ThreadPool, prelude::*},
     seqlock::SeqLock,
-    solana_account::{Account, AccountSharedData, ReadableAccount},
+    solana_account::{Account, AccountSharedData, DataChunks, ReadableAccount},
     solana_clock::{Epoch, Slot},
     solana_epoch_schedule::EpochSchedule,
     solana_lattice_hash::{
@@ -581,6 +581,18 @@ impl ReadableAccount for LoadedAccount<'_> {
         match self {
             LoadedAccount::Stored(stored_account) => stored_account.data(),
             LoadedAccount::Cached(cached_account) => cached_account.account.data(),
+        }
+    }
+    fn data_len(&self) -> usize {
+        match self {
+            LoadedAccount::Stored(stored_account) => stored_account.data_len(),
+            LoadedAccount::Cached(cached_account) => cached_account.account.data_len(),
+        }
+    }
+    fn data_chunks(&self) -> DataChunks<'_> {
+        match self {
+            LoadedAccount::Stored(stored_account) => stored_account.data_chunks(),
+            LoadedAccount::Cached(cached_account) => cached_account.account.data_chunks(),
         }
     }
     fn owner(&self) -> &Pubkey {
@@ -3002,7 +3014,11 @@ impl AccountsDb {
         mut sink: S,
     ) -> S {
         sink.write_part(&account.lamports().to_le_bytes());
-        sink.write_part(account.data());
+        // chunk by chunk, so a chunked underlying representation doesn't have
+        // to materialize a contiguous slice
+        for chunk in account.data_chunks() {
+            sink.write_part(chunk);
+        }
         sink.write_part(&[u8::from(account.executable())]);
         sink.write_part(account.owner().as_ref());
         sink.write_part(pubkey.as_ref());

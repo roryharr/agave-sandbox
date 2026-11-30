@@ -190,7 +190,7 @@ impl<'s, 'r, R: RequiredLenBufFileRead<'s>> AccountStorageReader<'s, 'r, R> {
                         return ControlFlow::Break(());
                     }
                     remaining -= stored_size;
-                    write_result = account_writer.write_account(&account);
+                    write_result = account_writer.write_account(account.pubkey(), &account);
                     match &write_result {
                         Ok(_) => ControlFlow::Continue(()),
                         Err(_) => ControlFlow::Break(()),

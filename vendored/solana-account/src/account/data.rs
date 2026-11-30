@@ -19,6 +19,12 @@ impl AccountData {
         self.data.is_empty()
     }
 
+    /// Iterates the bytes as contiguous chunks whose concatenation is
+    /// `as_slice()`, without requiring the whole range to be contiguous.
+    pub fn data_chunks(&self) -> DataChunks<'_> {
+        DataChunks::single(self.as_slice())
+    }
+
     /// Returns true if the underlying bytes are shared with another clone.
     pub fn is_shared(&self) -> bool {
         Arc::strong_count(&self.data) > 1
@@ -137,5 +143,31 @@ impl From<Vec<u8>> for AccountData {
 impl From<Arc<Vec<u8>>> for AccountData {
     fn from(data: Arc<Vec<u8>>) -> Self {
         Self { data }
+    }
+}
+
+/// Iterator over account data as contiguous chunks.
+///
+/// The concatenation of the chunks is the account data. Consumers that can
+/// process the data incrementally (hashing, writing to a file) should iterate
+/// chunks instead of requiring one contiguous slice, so that a chunked
+/// underlying representation doesn't have to materialize.
+#[derive(Debug)]
+pub struct DataChunks<'a> {
+    chunk: Option<&'a [u8]>,
+}
+
+impl<'a> DataChunks<'a> {
+    /// A single contiguous chunk.
+    pub fn single(data: &'a [u8]) -> Self {
+        Self { chunk: Some(data) }
+    }
+}
+
+impl<'a> Iterator for DataChunks<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.chunk.take()
     }
 }
