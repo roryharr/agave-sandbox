@@ -38,11 +38,7 @@ bincode = [
     "dep:solana-sysvar",
     "serde",
 ]
-dev-context-only-utils = [
-    "bincode",
-    "wincode",
-    "dep:qualifier_attr",
-]
+dev-context-only-utils = ["dep:qualifier_attr"]
 frozen-abi = [
     "solana-frozen-abi-macro/frozen-abi",
     "solana-frozen-abi/frozen-abi",
@@ -128,7 +124,7 @@ default-features = false
 
 [dev-dependencies.solana-account]
 path = "."
-features = ["dev-context-only-utils"]
+features = ["bincode", "dev-context-only-utils", "wincode"]
 
 [dev-dependencies.solana-pubkey]
 version = "4.4.0"

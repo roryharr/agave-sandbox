@@ -1397,6 +1397,31 @@ mod tests {
         truncate_and_test(av, index);
     }
 
+    #[test]
+    fn test_append_vec_fragmented_data() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("append_vec");
+        let av = AppendVec::new(&path, 1024 * 1024);
+        let data: Vec<_> = (0..1024).map(|i| i as u8).collect();
+        let owner = Pubkey::new_unique();
+        let contiguous = AccountSharedData::new_with_data(1, data.clone(), &owner);
+        // chunk boundaries need no alignment: the writer streams them back to back
+        let fragmented = AccountSharedData::new_with_shared_data(
+            1,
+            solana_account::AccountData::from_chunks_for_tests(&[
+                &data[..13],
+                &data[13..640],
+                &data[640..],
+            ]),
+            &owner,
+            false,
+        );
+        let pubkey = Pubkey::new_unique();
+        let index = av.append_account_test(&(pubkey, fragmented)).unwrap();
+        // the stored bytes must read back equal to the contiguous original
+        assert_eq!(av.get_account_test(index).unwrap(), (pubkey, contiguous));
+    }
+
     /// truncate `av` and make sure that we fail to get an account. This verifies that the eof
     /// code is working correctly.
     fn truncate_and_test(av: AppendVec, index: LogicalOffset) {

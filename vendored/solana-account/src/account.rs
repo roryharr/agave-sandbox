@@ -13,7 +13,7 @@ use {
 
 #[cfg(feature = "bincode")]
 mod bincode;
-mod data;
+pub(crate) mod data;
 
 pub use data::DataChunks;
 

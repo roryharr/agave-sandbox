@@ -11,7 +11,7 @@ use {
     },
     itertools::Itertools as _,
     rand::{prelude::SliceRandom as _, rng},
-    solana_account::{Account, AccountSharedData, WritableAccount as _},
+    solana_account::{Account, AccountData, AccountSharedData, WritableAccount as _},
     solana_clock::Slot,
     solana_lattice_hash::lt_hash::Checksum as LtHashChecksum,
     solana_pubkey::{PUBKEY_BYTES, Pubkey},
@@ -2486,6 +2486,22 @@ fn test_hash_stored_account() {
             .checksum(),
         expected_account_hash,
         "Account-based hashing must be consistent with StoredAccountInfo-based one."
+    );
+
+    // An account with fragmented data must hash identically to the same
+    // bytes held contiguously.
+    let fragmented_account = AccountSharedData::new_with_shared_data(
+        account.lamports(),
+        AccountData::from_chunks_for_tests(&[&data[..1], &data[1..]]),
+        account.owner(),
+        account.executable(),
+    );
+    assert_eq!(
+        AccountsDb::lt_hash_account(&fragmented_account, stored_account.pubkey())
+            .0
+            .checksum(),
+        expected_account_hash,
+        "hashing fragmented data must be consistent with contiguous hashing"
     );
 }
 

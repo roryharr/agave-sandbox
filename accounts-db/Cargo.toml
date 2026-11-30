@@ -101,7 +101,7 @@ agave-logger = { path = "../logger", features = ["agave-unstable-api"] }
 agave-reserved-account-keys = { path = "../reserved-account-keys", features = ["agave-unstable-api"] }
 criterion = { workspace = true }
 rand_chacha = { workspace = true }
-solana-account = { workspace = true, features = ["wincode"] }
+solana-account = { workspace = true, features = ["dev-context-only-utils", "wincode"] }
 solana-accounts-db = { path = ".", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-instruction = { workspace = true }
 solana-sdk-ids = { workspace = true }

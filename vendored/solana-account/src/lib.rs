@@ -4,7 +4,7 @@
 
 #[cfg(feature = "stable-abi")]
 use solana_frozen_abi_macro::{frozen_abi, AbiExample, StableAbi, StableAbiSample};
-use {solana_clock::Epoch, solana_pubkey::Pubkey, std::sync::Arc};
+use {solana_clock::Epoch, solana_pubkey::Pubkey};
 
 mod account;
 pub use account::*;
@@ -122,10 +122,10 @@ pub struct AccountSharedData {
 /// Opaque handle to the account's data bytes. Cloning is O(1): clones share
 /// the underlying bytes. Mutating methods copy the bytes first if they are
 /// shared (copy-on-write).
-#[cfg_attr(feature = "stable-abi", derive(AbiExample, StableAbi, StableAbiSample))]
-#[cfg_attr(feature = "wincode", derive(wincode::SchemaRead, wincode::SchemaWrite))]
-#[derive(PartialEq, Eq, Clone, Default)]
-#[repr(transparent)]
+///
+/// The wincode schema and abi sampling are implemented by hand, pinned to the
+/// plain byte-vector encoding, so they are independent of the representation.
+#[derive(Clone)]
 pub struct AccountData {
-    data: Arc<Vec<u8>>,
+    repr: account::data::Repr,
 }
