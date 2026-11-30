@@ -126,6 +126,15 @@ impl AccountData {
         }
     }
 
+    /// True when `as_slice` would assemble (and cache) a contiguous copy of
+    /// the bytes instead of returning a view of existing memory.
+    pub fn as_slice_would_copy(&self) -> bool {
+        match &self.repr {
+            Repr::Contiguous(_) => false,
+            Repr::Fragmented(list) => list.segments.len() > 1 && list.contiguous.get().is_none(),
+        }
+    }
+
     /// Returns true if `self` and `other` share the same underlying bytes,
     /// i.e. they are clones of each other.
     pub fn ptr_eq(&self, other: &Self) -> bool {
