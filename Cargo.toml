@@ -117,6 +117,7 @@ members = [
     "unified-scheduler-logic",
     "unified-scheduler-pool",
     "validator",
+    "vendored/solana-account",
     "version",
     "vote",
     "votor",
@@ -634,3 +635,6 @@ blstrs = { git = "https://github.com/anza-xyz/blstrs", rev = "a1faffa3420bdaf410
 crossbeam-epoch = { git = "https://github.com/anza-xyz/crossbeam", rev = "5ee1c6ec671d94db14ed9238eb99e59a84555aad" }
 librocksdb-sys = { git = "https://github.com/anza-xyz/rust-rocksdb", rev = "4dba80dfe9434e595a971f5b2985ff9ba4fb31e7" }
 rocksdb = { git = "https://github.com/anza-xyz/rust-rocksdb", rev = "4dba80dfe9434e595a971f5b2985ff9ba4fb31e7" }
+# vendored from crates.io 5.4.0 for the page-COW AccountData experiment; see
+# ~/src/cow_accounts_shared_data.md
+solana-account = { path = "vendored/solana-account" }
