@@ -17,9 +17,10 @@ use {
         account_storage::AccountStoragesOrderer,
         account_storage_entry::AccountStorageEntry,
         account_storage_reader::{
-            ACCOUNT_STORAGE_MAX_BUFFER_SIZE, AccountStorageReader, TombstonesFilter,
-            open_storage_files, storage_file_buf_reader,
+            ACCOUNT_STORAGE_MAX_BUFFER_SIZE, AccountStorageReader, SlotCacheReader,
+            TombstonesFilter, open_storage_files, storage_file_buf_reader,
         },
+        accounts_db::AccountsFileId,
         accounts_file::AccountsFile,
     },
     solana_clock::Slot,
@@ -51,6 +52,7 @@ pub fn archive_snapshot(
     snapshot_slot: Slot,
     snapshot_hash: SnapshotHash,
     snapshot_storages: &[Arc<AccountStorageEntry>],
+    cached_roots: Vec<(AccountsFileId, SlotCacheReader<'_>)>,
     bank_snapshot_dir: impl AsRef<Path>,
     archive_path: impl AsRef<Path>,
     archive_format: ArchiveFormat,
@@ -136,6 +138,22 @@ pub fn archive_snapshot(
             archive
                 .append_dir_all(paths::BANK_SNAPSHOTS_DIR, &staging_snapshots_dir)
                 .map_err(E::ArchiveSnapshotsDir)?;
+
+            // Roots still in the write cache are archived straight from the cache, in the same
+            // format as the storage files below.
+            for (id, reader) in cached_roots {
+                let slot = reader.slot();
+                let path_in_archive =
+                    Path::new(ACCOUNTS_DIR).join(AccountsFile::file_name(slot, id));
+                let mut header = tar::Header::new_gnu();
+                header
+                    .set_path(path_in_archive)
+                    .map_err(|err| E::ArchiveCachedRoot(err, slot))?;
+                header.set_size(reader.len_for_archive() as u64);
+                header.set_cksum();
+                append_entry(archive.get_mut(), &header, |output| reader.write_to(output))
+                    .map_err(|err| E::ArchiveCachedRoot(err, slot))?;
+            }
 
             let storages_orderer = AccountStoragesOrderer::with_small_to_large_ratio(
                 snapshot_storages,

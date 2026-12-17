@@ -10,7 +10,9 @@ use {
     crossbeam_channel::bounded,
     itertools::Itertools,
     log::{info, trace},
-    solana_accounts_db::accounts_db::ACCOUNTS_DB_CONFIG_FOR_TESTING,
+    solana_accounts_db::{
+        account_storage_reader::SnapshotCachedRoots, accounts_db::ACCOUNTS_DB_CONFIG_FOR_TESTING,
+    },
     solana_clock::Slot,
     solana_core::snapshot_packager_service::SnapshotPackagerService,
     solana_genesis_config::GenesisConfig,
@@ -863,6 +865,7 @@ fn test_fastboot_snapshots_teardown() {
                 SnapshotKind::Fastboot,
                 &bank,
                 bank.get_snapshot_storages(None),
+                SnapshotCachedRoots::default(),
                 bank.status_cache.read().unwrap().root_slot_deltas(),
             );
             pending_snapshot_packages

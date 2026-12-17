@@ -43,6 +43,7 @@ use {
     log::*,
     rand::{rng, seq::SliceRandom},
     solana_accounts_db::{
+        account_storage_reader::SnapshotCachedRoots,
         accounts_db::{AccountsDb, AccountsDbConfig, IndexGenerationInfo},
         accounts_update_notifier_interface::AccountsUpdateNotifier,
     },
@@ -770,6 +771,7 @@ pub fn bank_to_full_snapshot_archive(
         SnapshotKind::Archive(snapshot_archive_kind),
         bank,
         bank.get_snapshot_storages(None),
+        SnapshotCachedRoots::default(),
         bank.status_cache.read().unwrap().root_slot_deltas(),
     );
 
@@ -795,6 +797,7 @@ pub fn bank_to_full_snapshot_archive(
         snapshot_package.hash,
         bank_snapshot_info.snapshot_dir,
         snapshot_storages,
+        &snapshot_package.cached_roots,
         &snapshot_config,
         &io_setup,
     )?;
@@ -835,6 +838,7 @@ pub fn bank_to_incremental_snapshot_archive(
         SnapshotKind::Archive(snapshot_archive_kind),
         bank,
         bank.get_snapshot_storages(Some(full_snapshot_slot)),
+        SnapshotCachedRoots::default(),
         bank.status_cache.read().unwrap().root_slot_deltas(),
     );
 
@@ -869,6 +873,7 @@ pub fn bank_to_incremental_snapshot_archive(
         snapshot_package.hash,
         bank_snapshot_info.snapshot_dir,
         snapshot_storages,
+        &snapshot_package.cached_roots,
         &snapshot_config,
         &io_setup,
     )?;

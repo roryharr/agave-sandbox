@@ -6,7 +6,10 @@ use {
         snapshot_hash::StartingSnapshotHashes,
     },
     snapshot_gossip_manager::SnapshotGossipManager,
-    solana_accounts_db::account_storage_entry::AccountStorageEntry,
+    solana_accounts_db::{
+        account_storage_entry::AccountStorageEntry,
+        account_storage_reader::SnapshotCachedRoots,
+    },
     solana_clock::Slot,
     solana_gossip::cluster_info::ClusterInfo,
     solana_measure::{meas_dur, measure::Measure, measure_us},
@@ -97,6 +100,7 @@ impl SnapshotPackagerService {
                         teardown_state = Some(TeardownState {
                             snapshot_slot: snapshot_package.slot,
                             snapshot_storages: snapshot_package.snapshot_storages.clone(),
+                            cached_roots: snapshot_package.cached_roots,
                             startup_hints: snapshot_package.startup_hints.clone(),
                             bank_snapshot_package: Some(snapshot_package.bank_snapshot_package),
                         });
@@ -109,13 +113,6 @@ impl SnapshotPackagerService {
                         );
 
                         continue;
-                    } else {
-                        teardown_state = Some(TeardownState {
-                            snapshot_slot: snapshot_package.slot,
-                            snapshot_storages: snapshot_package.snapshot_storages.clone(),
-                            startup_hints: snapshot_package.startup_hints.clone(),
-                            bank_snapshot_package: None,
-                        });
                     }
 
                     let archive_time = Instant::now();
@@ -159,7 +156,8 @@ impl SnapshotPackagerService {
                             snapshot_slot,
                             snapshot_hash,
                             &bank_snapshot_info.snapshot_dir,
-                            snapshot_package.snapshot_storages,
+                            snapshot_package.snapshot_storages.clone(),
+                            &snapshot_package.cached_roots,
                             snapshot_config,
                             &io_setup,
                         ) {
@@ -172,6 +170,16 @@ impl SnapshotPackagerService {
                         }
                     }
                     let archive_time_us = archive_time.elapsed().as_micros();
+
+                    // Hand the storages and cached roots to teardown once archived, rather than
+                    // cloning them beforehand
+                    teardown_state = Some(TeardownState {
+                        snapshot_slot: snapshot_package.slot,
+                        snapshot_storages: snapshot_package.snapshot_storages,
+                        cached_roots: snapshot_package.cached_roots,
+                        startup_hints: snapshot_package.startup_hints,
+                        bank_snapshot_package: None,
+                    });
 
                     if let Some(snapshot_gossip_manager) = snapshot_gossip_manager.as_mut() {
                         snapshot_gossip_manager
@@ -235,7 +243,8 @@ impl SnapshotPackagerService {
     fn teardown(state: TeardownState, snapshot_config: &SnapshotConfig) {
         let TeardownState {
             snapshot_slot,
-            snapshot_storages,
+            mut snapshot_storages,
+            cached_roots,
             bank_snapshot_package,
             startup_hints,
         } = state;
@@ -274,6 +283,14 @@ impl SnapshotPackagerService {
             }
             info!("Serializing bank snapshot... Done in {:?}", start.elapsed());
         }
+
+        info!("Writing cached roots to storage files...");
+        let start = Instant::now();
+        snapshot_storages.extend(cached_roots.write_to_storages());
+        info!(
+            "Writing cached roots to storage files... Done in {:?}",
+            start.elapsed(),
+        );
 
         info!("Flushing account storages...");
         let start = Instant::now();
@@ -364,6 +381,9 @@ struct TeardownState {
     snapshot_slot: Slot,
     /// The storages of the latest snapshot
     snapshot_storages: Vec<Arc<AccountStorageEntry>>,
+    /// The roots of the latest snapshot that were still in the write cache, written to storage
+    /// files at teardown
+    cached_roots: SnapshotCachedRoots,
     /// For fastboot snapshots archiving is not required so serialization of the bank snapshot
     /// can be deferred until teardown. In this case `bank_snapshot_package` will be `Some` and
     /// during teardown the bank snapshot will be serialized to storage. For other snapshot types

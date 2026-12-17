@@ -1,20 +1,27 @@
 use {
     crate::{
         account_info::Offset,
+        account_storage::stored_account_info::StoredAccountInfo,
         account_storage_entry::AccountStorageEntry,
-        accounts_file::OpenFileForBulkRead,
+        accounts_cache::SlotCache,
+        accounts_db::AccountsFileId,
+        accounts_file::{AccountsFileProvider, OpenFileForBulkRead},
         append_vec::{AppendVec, AppendVecAccountWriter},
     },
     agave_fs::{
         buffered_reader::{self, BufReaderWithOverflow, RequiredLenBufFileRead},
         io_setup::IoSetupState,
     },
+    rand::{Rng as _, rng},
+    solana_account::ReadableAccount,
     solana_clock::Slot,
     solana_system_interface::MAX_PERMITTED_DATA_LENGTH,
     std::{
         cmp,
         io::{self, Write},
         ops::ControlFlow,
+        path::PathBuf,
+        sync::Arc,
     },
 };
 
@@ -204,6 +211,115 @@ impl<'s, 'r, R: RequiredLenBufFileRead<'s>> AccountStorageReader<'s, 'r, R> {
                 io::ErrorKind::UnexpectedEof,
                 "incomplete account archive scan",
             ));
+        }
+        Ok(())
+    }
+}
+
+/// The roots that were still in the write cache when a snapshot was taken, held by the snapshot
+/// so they do not have to be flushed first. Each is a new slot cache holding only the newest
+/// version of each account, the accounts a flush with clean would store, so a flush can free the
+/// write cache's slot caches and the versions that were deduped away.
+#[derive(Debug, Default)]
+pub struct SnapshotCachedRoots {
+    /// Ordered by slot, newest first, each with the id of its storage file in the snapshot
+    roots: Vec<(AccountsFileId, Arc<SlotCache>)>,
+    /// The accounts paths to write storage files into
+    paths: Vec<PathBuf>,
+    accounts_file_provider: AccountsFileProvider,
+}
+
+impl SnapshotCachedRoots {
+    pub(crate) fn new(
+        roots: Vec<(AccountsFileId, Arc<SlotCache>)>,
+        paths: Vec<PathBuf>,
+        accounts_file_provider: AccountsFileProvider,
+    ) -> Self {
+        Self {
+            roots,
+            paths,
+            accounts_file_provider,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.roots.is_empty()
+    }
+
+    /// Returns a reader for each root, with the id of its storage file
+    pub fn iter(&self) -> impl Iterator<Item = (AccountsFileId, SlotCacheReader<'_>)> {
+        self.roots
+            .iter()
+            .map(|(id, slot_cache)| (*id, SlotCacheReader::new(slot_cache)))
+    }
+
+    /// Writes each root into a new storage file, for a bank snapshot that fastboot will load.
+    /// The storages are not added to the accounts db's storages or index.
+    pub fn write_to_storages(&self) -> impl Iterator<Item = Arc<AccountStorageEntry>> {
+        self.roots.iter().map(|(id, slot_cache)| {
+            let (id, slot) = (*id, slot_cache.slot());
+            let path = &self.paths[rng().random_range(0..self.paths.len())];
+            let storage = AccountStorageEntry::new(
+                path,
+                slot,
+                id,
+                SlotCacheReader::new(slot_cache).len_for_archive() as u64,
+                self.accounts_file_provider,
+            );
+            let items: Vec<_> = slot_cache.iter().collect();
+            let accounts: Vec<_> = items
+                .iter()
+                .map(|item| (item.key(), item.value().as_ref()))
+                .collect();
+            storage
+                .write_accounts(&(slot, &accounts[..]))
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "failed to write cached root to storage! slot: {slot}, id: {id}, error: \
+                         {err}",
+                    )
+                });
+            Arc::new(storage)
+        })
+    }
+}
+
+/// Scans the accounts of a slot cache into an archive writer, as `AccountStorageReader` does for
+/// a storage
+pub struct SlotCacheReader<'a> {
+    slot_cache: &'a SlotCache,
+}
+
+impl<'a> SlotCacheReader<'a> {
+    pub(crate) fn new(slot_cache: &'a SlotCache) -> Self {
+        Self { slot_cache }
+    }
+
+    pub fn slot(&self) -> Slot {
+        self.slot_cache.slot()
+    }
+
+    /// Returns the number of bytes required to archive this slot cache, in the AppendVec format.
+    pub fn len_for_archive(&self) -> usize {
+        self.slot_cache
+            .iter()
+            .map(|entry| AppendVec::calculate_stored_size(entry.value().data().len()))
+            .sum()
+    }
+
+    /// Writes the accounts as AppendVec archive records.
+    pub fn write_to(self, output: impl Write) -> io::Result<()> {
+        let mut account_writer = AppendVecAccountWriter::new(output);
+        for entry in self.slot_cache.iter() {
+            let account = entry.value();
+            account_writer.write_account(&StoredAccountInfo {
+                pubkey: entry.key(),
+                lamports: account.lamports(),
+                owner: account.owner(),
+                data: account.data(),
+                executable: account.executable(),
+                rent_epoch: account.rent_epoch(),
+            })?;
         }
         Ok(())
     }
