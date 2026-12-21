@@ -36,7 +36,7 @@ use {
             Arc,
             atomic::{AtomicBool, Ordering},
         },
-        time::Duration,
+        time::{Duration, Instant},
     },
 };
 
@@ -47,9 +47,13 @@ const MAX_IN_FLIGHT: u32 = 64;
 /// How long to wait for a completion when reads are in flight and the queue is empty. Pubkeys
 /// that arrive during the wait are not seen until it ends, so it is kept short.
 const COMPLETION_WAIT: Duration = Duration::from_micros(10);
-/// Maximum number of pubkeys a pass takes from the queue. Completions are handled whenever a read
-/// is pushed and at the end of each pass, so this bounds how long they wait behind pubkeys that
-/// push no read. It can exceed `MAX_IN_FLIGHT` because it counts pubkeys and not reads. Once
+/// Experiment: how long each submit setting runs before the sweep moves to the next
+const SWEEP_STEP: Duration = Duration::from_secs(60 * 60);
+/// Experiment: the number of submit batch depths swept, 1 to 64 in powers of 2
+const SWEEP_NUM_DEPTHS: u64 = 7;
+/// Maximum number of pubkeys a pass takes from the queue. Completions are handled every
+/// `submit_batch` reads and at the end of each pass, so this bounds how long they wait behind
+/// pubkeys that push no read. It can exceed `MAX_IN_FLIGHT` because it counts pubkeys and not reads. Once
 /// `MAX_IN_FLIGHT` reads are in flight, the prefetch of another account is dropped.
 const MAX_PUBKEYS_PER_PASS: NonZeroUsize = NonZeroUsize::new(128).unwrap();
 /// How long an idle thread waits for pubkeys before checking whether to exit
@@ -62,8 +66,18 @@ const PAGE_CACHE_READ_US: u64 = 20;
 type CompletedAccount = (AccountRead, Result<AccountSharedData, AccountsFileError>);
 
 pub struct RingPrefetcher {
-    reader: RingFileReader<Pubkey>,
-    reads: ahash::HashMap<Pubkey, ReadOp>,
+    /// each read in flight carries its account's state
+    reader: RingFileReader<ReadOp>,
+    /// reads pushed since the last submit
+    num_queued: usize,
+    /// Number of queued reads that are submitted together. Each submit is a syscall, so a pass
+    /// submits once per this many reads and once at its end, not once per read. Swept.
+    submit_batch: usize,
+    /// whether follow-up reads are submitted as soon as `reap` queues them, or with the next batch.
+    /// Swept.
+    submit_follow_ups_inline: bool,
+    /// when the submit sweep started
+    sweep_start: Instant,
     completed: VecDeque<CompletedAccount>,
     /// what this pass did so far
     pass_stats: PrefetchAccountsStatsSub,
@@ -80,10 +94,10 @@ impl RingPrefetcher {
         let reader = RingFileReader::new(MAX_IN_FLIGHT)?;
         Ok(Self {
             reader,
-            reads: ahash::HashMap::with_capacity_and_hasher(
-                MAX_IN_FLIGHT as usize * 2,
-                ahash::RandomState::default(),
-            ),
+            num_queued: 0,
+            submit_batch: 0,
+            submit_follow_ups_inline: false,
+            sweep_start: Instant::now(),
             completed: VecDeque::with_capacity(MAX_IN_FLIGHT as usize),
             pass_stats: PrefetchAccountsStatsSub::default(),
             meta_entry_buffers: (0..MAX_IN_FLIGHT)
@@ -104,6 +118,7 @@ impl RingPrefetcher {
 
     fn do_run(&mut self, consumer: &Consumer<Pubkey>, exit: &AtomicBool) -> io::Result<()> {
         while !exit.load(Ordering::Relaxed) {
+            self.update_submit_sweep();
             let pubkeys = if self.in_flight.is_empty() {
                 // nothing in flight means no completions to handle, so block until pubkeys arrive
                 match consumer.reserve_read_batch_timeout(MAX_PUBKEYS_PER_PASS, IDLE_WAIT) {
@@ -126,6 +141,7 @@ impl RingPrefetcher {
             }
             if queue_empty && !self.in_flight.is_empty() {
                 // nothing else to do, so wait briefly for a read to complete
+                self.pass_stats.num_submits += 1;
                 self.reader.submit_and_wait(COMPLETION_WAIT)?;
             }
             self.submit_and_handle_completions()?;
@@ -135,12 +151,32 @@ impl RingPrefetcher {
         Ok(())
     }
 
+    /// Experiment: moves to the next submit setting every `SWEEP_STEP`. Each of the 14 settings
+    /// runs once per cycle: every batch depth with follow-ups submitted inline, then every batch
+    /// depth without.
+    fn update_submit_sweep(&mut self) {
+        let step = self.sweep_start.elapsed().as_secs() / SWEEP_STEP.as_secs();
+        let submit_batch = 1 << (step % SWEEP_NUM_DEPTHS);
+        let submit_follow_ups_inline = (step / SWEEP_NUM_DEPTHS).is_multiple_of(2);
+        if (submit_batch, submit_follow_ups_inline)
+            != (self.submit_batch, self.submit_follow_ups_inline)
+        {
+            info!(
+                "prefetch submit sweep: batch depth {submit_batch}, follow-ups submitted inline \
+                 {submit_follow_ups_inline}"
+            );
+            self.submit_batch = submit_batch;
+            self.submit_follow_ups_inline = submit_follow_ups_inline;
+        }
+        self.pass_stats.submit_batch = self.submit_batch;
+        self.pass_stats.submit_follow_ups_inline = self.submit_follow_ups_inline;
+    }
+
     /// Pushes a read of each account that is not cached or already being read
     fn dispatch(&mut self, pubkeys: impl ExactSizeIterator<Item = Pubkey>) -> io::Result<()> {
         self.pass_stats.num_received += pubkeys.len() as u64;
         for pubkey in pubkeys {
             if let Some(account) = self.in_flight.start(&self.db, pubkey, &mut self.pass_stats) {
-                // pushing and submitting handle completions too
                 self.push_read(account)?;
             }
         }
@@ -157,10 +193,8 @@ impl RingPrefetcher {
             .unwrap_or_else(|| Vec::with_capacity(META_ENTRY_BUFFER_SIZE));
         let (pubkey, slot) = (account.pubkey, account.slot);
         match ReadOp::try_new_meta_entry_read(account, buffer) {
-            Ok((read, op)) => match self.reader.try_push(read) {
-                Ok(()) => {
-                    self.reads.insert(pubkey, op);
-                }
+            Ok(read) => match self.reader.try_push(read) {
+                Ok(()) => self.num_queued += 1,
                 // the reader is full, so drop this prefetch
                 Err(read) => {
                     self.meta_entry_buffers.push(read.buf);
@@ -175,9 +209,10 @@ impl RingPrefetcher {
                     .finish(&self.db, pubkey, slot, None, &mut self.pass_stats);
             }
         }
-        // Submit each read as it is pushed, not at the end of the batch. A read that hits the page
-        // cache completes during its own submit, so waiting would delay it.
-        self.submit_and_handle_completions()
+        if self.num_queued >= self.submit_batch {
+            self.submit_and_handle_completions()?;
+        }
+        Ok(())
     }
 
     /// Submits queued reads, then handles every completed read. Page cache hits complete during the
@@ -186,12 +221,9 @@ impl RingPrefetcher {
         if self.in_flight.is_empty() {
             return Ok(());
         }
-        self.reader.submit()?;
+        self.submit()?;
         self.reader.reap(|read| {
-            let op = self
-                .reads
-                .remove(&read.token)
-                .expect("a read in the reader has its state");
+            let op = read.context;
             // from push to completion, so it includes time queued
             let read_us = op.pushed().elapsed().as_micros() as u64;
             Self::count_read(&mut self.pass_stats, op.is_data_read(), read_us);
@@ -202,12 +234,17 @@ impl RingPrefetcher {
                     self.completed.push_back((account, account_data));
                     None
                 }
-                Completed::NextRead(next_read, op) => {
-                    self.reads.insert(next_read.token, op);
+                Completed::NextRead(next_read) => {
+                    self.num_queued += 1;
                     Some(next_read)
                 }
             }
         })?;
+        if self.submit_follow_ups_inline && self.num_queued > 0 {
+            // Submit follow-up reads now rather than with the next batch, which may be a pass away.
+            // Their completions are handled by the next reap.
+            self.submit()?;
+        }
         while let Some((account, account_data)) = self.completed.pop_front() {
             // a failed read is left to a load on the critical path
             self.in_flight.finish(
@@ -218,6 +255,14 @@ impl RingPrefetcher {
                 &mut self.pass_stats,
             );
         }
+        Ok(())
+    }
+
+    /// Submits the queued reads
+    fn submit(&mut self) -> io::Result<()> {
+        self.pass_stats.num_submits += 1;
+        self.reader.submit()?;
+        self.num_queued = 0;
         Ok(())
     }
 

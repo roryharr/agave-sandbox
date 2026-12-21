@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// What one pass of the prefetch thread did, accumulated once per pass
 #[derive(Debug, Default)]
@@ -18,6 +18,10 @@ pub struct PrefetchAccountsStatsSub {
     pub read_us: u64,
     pub max_read_us: u64,
     pub max_in_flight: usize,
+    pub num_submits: u64,
+    /// the submit sweep's setting during the pass
+    pub submit_batch: usize,
+    pub submit_follow_ups_inline: bool,
 }
 
 #[derive(Debug, Default)]
@@ -56,6 +60,12 @@ pub struct PrefetchAccountsStats {
     pub max_read_us: AtomicU64,
     /// the most reads in flight at once
     pub max_in_flight: AtomicU64,
+    /// submits to the ring, each a syscall
+    pub num_submits: AtomicU64,
+    /// Experiment: the submit sweep's batch depth in the last pass
+    pub submit_batch: AtomicU64,
+    /// Experiment: whether the last pass submitted follow-up reads as soon as they were queued
+    pub submit_follow_ups_inline: AtomicBool,
 }
 
 impl PrefetchAccountsStats {
@@ -92,6 +102,12 @@ impl PrefetchAccountsStats {
             .fetch_max(pass_stats.max_read_us, Ordering::Relaxed);
         self.max_in_flight
             .fetch_max(pass_stats.max_in_flight as u64, Ordering::Relaxed);
+        self.num_submits
+            .fetch_add(pass_stats.num_submits, Ordering::Relaxed);
+        self.submit_batch
+            .store(pass_stats.submit_batch as u64, Ordering::Relaxed);
+        self.submit_follow_ups_inline
+            .store(pass_stats.submit_follow_ups_inline, Ordering::Relaxed);
     }
 
     pub fn report(&self) {
@@ -178,6 +194,21 @@ impl PrefetchAccountsStats {
                 "max_in_flight",
                 self.max_in_flight.swap(0, Ordering::Relaxed),
                 i64
+            ),
+            (
+                "num_submits",
+                self.num_submits.swap(0, Ordering::Relaxed),
+                i64
+            ),
+            (
+                "submit_batch",
+                self.submit_batch.load(Ordering::Relaxed),
+                i64
+            ),
+            (
+                "submit_follow_ups_inline",
+                self.submit_follow_ups_inline.load(Ordering::Relaxed),
+                bool
             ),
         );
     }
