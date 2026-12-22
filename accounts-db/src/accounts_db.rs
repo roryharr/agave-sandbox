@@ -4285,47 +4285,34 @@ impl AccountsDb {
         slot: Slot,
         full_snapshot_slot: Slot,
     ) -> Option<IncrementalAccounts> {
-        /// The accounts written in one slot: offsets by (storage slot, storage id), and closed
-        /// accounts
-        #[derive(Default)]
-        struct SlotGroup {
-            stored: ahash::HashMap<(Slot, AccountsFileId), Vec<Offset>>,
-            tombstones: Vec<Pubkey>,
-        }
-        type Groups = ahash::HashMap<Slot, SlotGroup>;
-        fn merge(mut groups: Groups, other: Groups) -> Groups {
-            for (slot, other) in other {
-                let group = groups.entry(slot).or_default();
-                for (storage, offsets) in other.stored {
-                    group.stored.entry(storage).or_default().extend(offsets);
-                }
-                group.tombstones.extend(other.tombstones);
-            }
-            groups
-        }
-
         let found_cached = AtomicBool::new(false);
-        let groups = self
+        let (mut stored, mut tombstones): (Vec<_>, Vec<_>) = self
             .hot_index
             .merge_sealed(slot, |hot_full_snapshot_slot, entries| {
                 (hot_full_snapshot_slot == full_snapshot_slot).then(|| {
                     entries
                         .par_iter()
-                        .fold(Groups::default, |mut groups, item| {
+                        .filter_map(|item| {
                             let entry = item.value();
-                            let group = groups.entry(entry.slot).or_default();
                             match entry.location {
-                                HotLocation::Cached => found_cached.store(true, Ordering::Relaxed),
-                                HotLocation::Stored { storage_slot, info } => group
-                                    .stored
-                                    .entry((storage_slot, info.store_id()))
-                                    .or_default()
-                                    .push(info.offset()),
-                                HotLocation::Tombstone => group.tombstones.push(*item.key()),
+                                HotLocation::Cached => {
+                                    found_cached.store(true, Ordering::Relaxed);
+                                    None
+                                }
+                                HotLocation::Stored { storage_slot, info } => {
+                                    Some(rayon::iter::Either::Left((
+                                        entry.slot,
+                                        storage_slot,
+                                        info.store_id(),
+                                        info.offset(),
+                                    )))
+                                }
+                                HotLocation::Tombstone => {
+                                    Some(rayon::iter::Either::Right((entry.slot, *item.key())))
+                                }
                             }
-                            groups
                         })
-                        .reduce(Groups::default, merge)
+                        .partition_map(|either| either)
                 })
             })
             .flatten()?;
@@ -4334,31 +4321,32 @@ impl AccountsDb {
             return None;
         }
 
-        let slots: Option<Vec<_>> = groups
-            .into_par_iter()
-            .map(|(slot, group)| {
-                let stored = group
-                    .stored
-                    .into_iter()
-                    .map(|((storage_slot, store_id), offsets)| {
-                        let storage = self
-                            .storage
-                            .get_account_storage_entry(storage_slot, store_id);
-                        if storage.is_none() {
-                            error!(
-                                "Storage {store_id} at slot {storage_slot} of a hot index entry \
-                                 is missing"
-                            );
-                        }
-                        Some((storage?, offsets))
-                    })
-                    .collect::<Option<_>>()?;
-                Some(IncrementalSlot::new(slot, stored, group.tombstones))
-            })
-            .collect();
-        let mut slots = slots?;
-        slots.sort_unstable_by_key(IncrementalSlot::slot);
-        Some(IncrementalAccounts::new(slots))
+        // Sorting groups the accounts by slot and storage, with each storage's offsets ascending
+        stored.par_sort_unstable();
+        tombstones.par_sort_unstable_by_key(|(slot, _pubkey)| *slot);
+        let mut slots = BTreeMap::<Slot, (Vec<_>, Vec<_>)>::new();
+        for run in stored.chunk_by(|a, b| (a.0, a.1, a.2) == (b.0, b.1, b.2)) {
+            let (slot, storage_slot, store_id, _offset) = run[0];
+            let Some(storage) = self
+                .storage
+                .get_account_storage_entry(storage_slot, store_id)
+            else {
+                error!("Storage {store_id} at slot {storage_slot} of a hot index entry is missing");
+                return None;
+            };
+            let offsets = run.iter().map(|(.., offset)| *offset).collect();
+            slots.entry(slot).or_default().0.push((storage, offsets));
+        }
+        for run in tombstones.chunk_by(|a, b| a.0 == b.0) {
+            let pubkeys = run.iter().map(|(_slot, pubkey)| *pubkey);
+            slots.entry(run[0].0).or_default().1.extend(pubkeys);
+        }
+        Some(IncrementalAccounts::new(
+            slots
+                .into_iter()
+                .map(|(slot, (stored, tombstones))| IncrementalSlot::new(slot, stored, tombstones))
+                .collect(),
+        ))
     }
 
     /// Marks slots <= slot as already swept for zero-lamport-single-ref shrink eligibility

@@ -24,16 +24,17 @@ pub struct IncrementalSlot {
 }
 
 impl IncrementalSlot {
+    /// Each storage's offsets must be in ascending order, so it is read in order
     pub(crate) fn new(
         slot: Slot,
-        mut stored: Vec<(Arc<AccountStorageEntry>, Vec<Offset>)>,
+        stored: Vec<(Arc<AccountStorageEntry>, Vec<Offset>)>,
         tombstones: Vec<Pubkey>,
     ) -> Self {
-        // Read each storage in offset order
-        for (_storage, offsets) in &mut stored {
-            offsets.sort_unstable();
-        }
-        stored.sort_unstable_by_key(|(storage, _offsets)| storage.id());
+        debug_assert!(
+            stored
+                .iter()
+                .all(|(_storage, offsets)| offsets.is_sorted())
+        );
         Self {
             slot,
             stored,
