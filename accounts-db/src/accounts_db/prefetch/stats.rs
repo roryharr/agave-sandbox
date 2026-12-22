@@ -206,7 +206,7 @@ impl PrefetchAccountsStats {
                 i64
             ),
             (
-                "submit_follow_ups_inline",
+                "follow_ups_inline",
                 self.submit_follow_ups_inline.load(Ordering::Relaxed) as i64,
                 i64
             ),
