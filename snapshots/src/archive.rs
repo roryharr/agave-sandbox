@@ -21,6 +21,7 @@ use {
             open_storage_files, storage_file_buf_reader,
         },
         accounts_file::AccountsFile,
+        incremental_accounts::IncrementalAccounts,
     },
     solana_clock::Slot,
     solana_measure::measure::Measure,
@@ -45,12 +46,14 @@ const STORAGE_FILE_OPEN_CHUNK_SIZE: usize = 25
     * (INTERLEAVE_TAR_ENTRIES_SMALL_TO_LARGE_RATIO.0
         + INTERLEAVE_TAR_ENTRIES_SMALL_TO_LARGE_RATIO.1);
 
-/// Archives a snapshot into `archive_path`
+/// Archives a snapshot into `archive_path`, with the accounts of `snapshot_storages` and of
+/// `incremental_accounts`
 pub fn archive_snapshot(
     snapshot_archive_kind: SnapshotArchiveKind,
     snapshot_slot: Slot,
     snapshot_hash: SnapshotHash,
     snapshot_storages: &[Arc<AccountStorageEntry>],
+    incremental_accounts: Option<&IncrementalAccounts>,
     bank_snapshot_dir: impl AsRef<Path>,
     archive_path: impl AsRef<Path>,
     archive_format: ArchiveFormat,
@@ -234,6 +237,29 @@ pub fn archive_snapshot(
                 buf_reader = chunk_reader
                     .rebind()
                     .map_err(E::StorageFileBufReaderError)?;
+            }
+
+            // Each slot is written as a storage file. The size goes in the entry header before
+            // the accounts, so each slot is buffered first.
+            let incremental_slots =
+                incremental_accounts.map_or(&[][..], |accounts| accounts.slots());
+            let mut buffer = Vec::new();
+            for (id, incremental_slot) in incremental_slots.iter().enumerate() {
+                let slot = incremental_slot.slot();
+                buffer.clear();
+                incremental_slot
+                    .write_to(&mut buffer)
+                    .map_err(|err| E::ArchiveIncrementalAccounts(err, slot))?;
+                let path_in_archive =
+                    Path::new(ACCOUNTS_DIR).join(AccountsFile::file_name(slot, id as u32));
+                let mut header = tar::Header::new_gnu();
+                header
+                    .set_path(path_in_archive)
+                    .map_err(|err| E::ArchiveIncrementalAccounts(err, slot))?;
+                header.set_size(buffer.len() as u64);
+                header.set_cksum();
+                append_entry(archive.get_mut(), &header, |output| output.write_all(&buffer))
+                    .map_err(|err| E::ArchiveIncrementalAccounts(err, slot))?;
             }
 
             archive.into_inner().map_err(E::FinishArchive)?;

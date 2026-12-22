@@ -122,6 +122,10 @@ impl SnapshotController {
             let bank_slot = bank.slot();
             self.set_latest_abs_request_slot(bank_slot);
             squash_timing += bank.squash();
+            if request_kind != SnapshotRequestKind::FastbootSnapshot {
+                // Cut the hot index exactly at the snapshot root, before any later root is added
+                bank.rc.accounts.accounts_db.seal_hot_index(bank_slot);
+            }
 
             is_root_bank_squashed = bank_slot == root;
 

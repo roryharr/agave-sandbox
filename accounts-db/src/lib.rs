@@ -23,6 +23,8 @@ mod append_vec;
 pub mod bank_id;
 pub mod blockhash_queue;
 pub mod contains;
+mod hot_index;
+pub mod incremental_accounts;
 pub mod is_loadable;
 mod is_zero_lamport;
 mod obsolete_accounts;

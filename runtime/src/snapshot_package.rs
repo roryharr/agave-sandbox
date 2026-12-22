@@ -6,7 +6,9 @@ use {
         serde_snapshot::StartupHints,
     },
     agave_snapshots::{SnapshotArchiveKind, SnapshotKind, snapshot_hash::SnapshotHash},
-    solana_accounts_db::account_storage_entry::AccountStorageEntry,
+    solana_accounts_db::{
+        account_storage_entry::AccountStorageEntry, incremental_accounts::IncrementalAccounts,
+    },
     solana_clock::Slot,
     std::{sync::Arc, time::Instant},
 };
@@ -20,6 +22,9 @@ pub struct SnapshotPackage {
     pub slot: Slot,
     pub hash: SnapshotHash,
     pub snapshot_storages: Vec<Arc<AccountStorageEntry>>,
+    /// For an incremental snapshot, its accounts from the hot index. Archived instead of the
+    /// storages after the base slot.
+    pub incremental_accounts: Option<IncrementalAccounts>,
     pub bank_snapshot_package: BankSnapshotPackage,
     pub startup_hints: StartupHints,
 
@@ -62,6 +67,7 @@ impl SnapshotPackage {
             bank_snapshot_package,
             startup_hints: StartupHints::new_from_bank(bank),
             snapshot_storages,
+            incremental_accounts: None,
             enqueued: Instant::now(),
         }
     }
@@ -83,6 +89,7 @@ impl SnapshotPackage {
             slot: Slot::default(),
             hash: SnapshotHash(Hash::default()),
             snapshot_storages: Vec::default(),
+            incremental_accounts: None,
             bank_snapshot_package,
             startup_hints: StartupHints::default(),
             enqueued: Instant::now(),

@@ -415,8 +415,9 @@ impl AccountsCache {
             .map(|result| result.value().clone())
     }
 
-    /// A root without a slot cache is not tracked; nothing stores into a slot once it is rooted
-    pub fn add_root(&self, bank_id: BankId) -> Option<Slot> {
+    /// A root without a slot cache is not tracked; nothing stores into a slot once it is rooted.
+    /// Returns the root's slot cache, and whether it was newly rooted.
+    pub fn add_root(&self, bank_id: BankId) -> Option<(Arc<SlotCache>, bool)> {
         // Held across the lookup so a concurrent `remove_bank` can't leave this root stranded
         let mut unflushed_roots = self.unflushed_roots.write().unwrap();
         if let Some(cache) = self.cache.get(&bank_id) {
@@ -431,7 +432,7 @@ impl AccountsCache {
                     .rooted_bytes
                     .fetch_add(slot_bytes, Ordering::Relaxed);
             }
-            Some(cache.slot)
+            Some((Arc::clone(&cache), is_new_root))
         } else {
             None
         }

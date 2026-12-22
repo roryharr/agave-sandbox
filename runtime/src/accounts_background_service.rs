@@ -244,15 +244,13 @@ impl SnapshotRequestHandler {
             enqueued: _,
         } = snapshot_request;
 
+        let accounts_db = &snapshot_root_bank.rc.accounts.accounts_db;
         if snapshot_kind.is_full_snapshot() {
             // The latest full snapshot slot is what accounts-db uses to properly handle
             // zero lamport accounts.  We are handling a full snapshot request here, and
             // since taking a snapshot is not allowed to fail, we can update accounts-db now.
-            snapshot_root_bank
-                .rc
-                .accounts
-                .accounts_db
-                .set_latest_full_snapshot_slot(snapshot_root_bank.slot());
+            accounts_db.set_latest_full_snapshot_slot(snapshot_root_bank.slot());
+            accounts_db.hot_index_full_snapshot(snapshot_root_bank.slot());
         }
 
         let mut flush_accounts_cache_time = Measure::start("flush_accounts_cache_time");
@@ -288,12 +286,23 @@ impl SnapshotRequestHandler {
 
         // Snapshot the bank and send over a snapshot package
         let mut snapshot_time = Measure::start("snapshot_time");
-        let snapshot_package = SnapshotPackage::new(
+        let mut snapshot_package = SnapshotPackage::new(
             snapshot_kind,
             &snapshot_root_bank,
             snapshot_root_bank.get_snapshot_storages(None),
             status_cache_slot_deltas,
         );
+        if let SnapshotKind::Archive(SnapshotArchiveKind::Incremental(base_slot)) = snapshot_kind {
+            snapshot_package.incremental_accounts = snapshot_root_bank
+                .rc
+                .accounts
+                .accounts_db
+                .capture_incremental_accounts(snapshot_root_bank.slot(), base_slot);
+        }
+        let incremental_num_accounts = snapshot_package
+            .incremental_accounts
+            .as_ref()
+            .map(|accounts| accounts.num_accounts());
         self.pending_snapshot_packages
             .lock()
             .unwrap()
@@ -321,6 +330,16 @@ impl SnapshotRequestHandler {
             ("total_us", total_time.as_us(), i64),
             ("non_snapshot_time_us", non_snapshot_time_us, i64),
             ("shrink_ancient_time_us", shrink_ancient_time_us, i64),
+            (
+                "incremental_from_hot_index",
+                i64::from(incremental_num_accounts.is_some()),
+                i64
+            ),
+            (
+                "incremental_num_accounts",
+                incremental_num_accounts.unwrap_or_default(),
+                i64
+            ),
         );
         Ok(snapshot_root_bank.slot())
     }

@@ -273,6 +273,11 @@ pub fn try_load_bank_forks_from_snapshot(
             .accounts
             .accounts_db
             .set_last_swept_full_snapshot_slot(full_snapshot_archive_info.slot());
+        // Incremental snapshots are built from the changes since the full snapshot
+        bank.rc
+            .accounts
+            .accounts_db
+            .enable_hot_index(full_snapshot_archive_info.slot());
     } else {
         assert!(
             bank.rc

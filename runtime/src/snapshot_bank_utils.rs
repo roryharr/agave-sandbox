@@ -795,6 +795,7 @@ pub fn bank_to_full_snapshot_archive(
         snapshot_package.hash,
         bank_snapshot_info.snapshot_dir,
         snapshot_storages,
+        None,
         &snapshot_config,
         &io_setup,
     )?;
@@ -828,6 +829,12 @@ pub fn bank_to_incremental_snapshot_archive(
     bank.rehash(); // Bank may have been manually modified by the caller
     bank.force_flush_accounts_cache();
     bank.clean_accounts();
+    // Uses the hot index if it was sealed at `bank`, else the storages after the full snapshot
+    let incremental_accounts = bank
+        .rc
+        .accounts
+        .accounts_db
+        .capture_incremental_accounts(bank.slot(), full_snapshot_slot);
 
     let snapshot_archive_kind = SnapshotArchiveKind::Incremental(full_snapshot_slot);
 
@@ -869,6 +876,7 @@ pub fn bank_to_incremental_snapshot_archive(
         snapshot_package.hash,
         bank_snapshot_info.snapshot_dir,
         snapshot_storages,
+        incremental_accounts,
         &snapshot_config,
         &io_setup,
     )?;
@@ -1911,6 +1919,194 @@ mod tests {
                 .is_none(),
             "Ensure Account1 has not been brought back from the dead"
         );
+    }
+
+    /// An incremental snapshot from the hot index restores to the same bank: with a closed
+    /// account, with changes from several hot index layers, and with changes seeded into the hot
+    /// index at startup from snapshots
+    #[test_case(AccountsFileProvider::AppendVec)]
+    #[test_case(AccountsFileProvider::Split)]
+    fn test_incremental_snapshots_from_hot_index(accounts_file_provider: AccountsFileProvider) {
+        let key1 = Keypair::new();
+        let key2 = Keypair::new();
+
+        let (_tmp_dir, accounts_dir) = create_tmp_accounts_dir_for_tests();
+        let bank_snapshots_dir = tempfile::TempDir::new().unwrap();
+        let full_snapshot_archives_dir = tempfile::TempDir::new().unwrap();
+        let incremental_snapshot_archives_dir = tempfile::TempDir::new().unwrap();
+        let snapshot_config = snapshot_config_for_tests(
+            &bank_snapshots_dir,
+            &full_snapshot_archives_dir,
+            &incremental_snapshot_archives_dir,
+        );
+
+        let GenesisConfigInfo {
+            mut genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config_with_leader(
+            1_000_000 * LAMPORTS_PER_SOL,
+            &Pubkey::new_unique(),
+            1_000_000 * LAMPORTS_PER_SOL,
+        );
+        // test expects 0 transaction fee
+        genesis_config.fee_rate_governor = solana_fee_calculator::FeeRateGovernor::new(0, 0);
+
+        let accounts_db_config = AccountsDbConfig {
+            accounts_file_provider,
+            ..ACCOUNTS_DB_CONFIG_FOR_TESTING
+        };
+
+        // Roots `bank` and seals the hot index at it, as requesting a snapshot does
+        let root_and_seal = |bank: &Bank| {
+            bank.squash();
+            bank.rc.accounts.accounts_db.seal_hot_index(bank.slot());
+        };
+        let full_snapshot_slot = 1;
+        let assert_from_hot_index = |bank: &Bank| {
+            let accounts = bank
+                .rc
+                .accounts
+                .accounts_db
+                .capture_incremental_accounts(bank.slot(), full_snapshot_slot)
+                .expect("incremental snapshot from the hot index");
+            assert!(accounts.num_accounts() > 0);
+            assert!(
+                accounts
+                    .slots()
+                    .iter()
+                    .all(|slot| (full_snapshot_slot + 1..=bank.slot()).contains(&slot.slot()))
+            );
+        };
+
+        let lamports_to_transfer = 123_456 * LAMPORTS_PER_SOL;
+        let (bank0, bank_forks) = Bank::new_with_paths_for_tests(
+            &genesis_config,
+            Some(BankTestConfig {
+                accounts_db_config: accounts_db_config.clone(),
+            }),
+            vec![accounts_dir],
+            None,
+        )
+        .wrap_with_bank_forks_for_tests();
+        let leader = *bank0.leader();
+        bank0
+            .transfer(lamports_to_transfer, &mint_keypair, &key2.pubkey())
+            .unwrap();
+        bank0.fill_bank_with_ticks_for_tests();
+
+        let bank1 = Bank::new_from_parent_with_bank_forks(
+            bank_forks.as_ref(),
+            bank0,
+            leader,
+            full_snapshot_slot,
+        );
+        bank1
+            .transfer(lamports_to_transfer, &key2, &key1.pubkey())
+            .unwrap();
+        bank1.fill_bank_with_ticks_for_tests();
+        bank1.set_block_id(Some(BlockId::default()));
+        root_and_seal(&bank1);
+        let full_snapshot_archive_info =
+            bank_to_full_snapshot_archive(&snapshot_config, &bank1).unwrap();
+        bank1
+            .rc
+            .accounts
+            .accounts_db
+            .hot_index_full_snapshot(full_snapshot_slot);
+
+        let restore = |incremental_snapshot_archive_info: &IncrementalSnapshotArchiveInfo| {
+            let (tmp_dir, accounts_dir) = create_tmp_accounts_dir_for_tests();
+            let bank = bank_from_snapshot_archives(
+                &[accounts_dir],
+                &full_snapshot_archive_info,
+                Some(incremental_snapshot_archive_info),
+                &snapshot_config,
+                &genesis_config,
+                &RuntimeConfig::default(),
+                None,
+                None, // leader_for_tests
+                None,
+                false,
+                accounts_db_config.clone(),
+                None,
+                Arc::default(),
+            )
+            .unwrap();
+            (bank, tmp_dir)
+        };
+
+        // Close Account1
+        let bank2 = Bank::new_from_parent_with_bank_forks(bank_forks.as_ref(), bank1, leader, 2);
+        let blockhash = bank2.last_blockhash();
+        let tx = SanitizedTransaction::from_transaction_for_tests(system_transaction::transfer(
+            &key1,
+            &key2.pubkey(),
+            lamports_to_transfer,
+            blockhash,
+        ));
+        let fee = bank2.get_fee_for_message(tx.message()).unwrap();
+        let tx = system_transaction::transfer(
+            &key1,
+            &key2.pubkey(),
+            lamports_to_transfer - fee,
+            blockhash,
+        );
+        bank2.process_transaction(&tx).unwrap();
+        assert_eq!(bank2.get_balance(&key1.pubkey()), 0);
+        bank2.fill_bank_with_ticks_for_tests();
+        bank2.set_block_id(Some(BlockId::default()));
+        root_and_seal(&bank2);
+        let incremental_snapshot_archive_info =
+            bank_to_incremental_snapshot_archive(&snapshot_config, &bank2, full_snapshot_slot)
+                .unwrap();
+        assert_from_hot_index(&bank2);
+        let (restored_bank2, _restored_dir2) = restore(&incremental_snapshot_archive_info);
+        assert_eq!(restored_bank2, *bank2);
+        assert!(restored_bank2.get_account(&key1.pubkey()).is_none());
+
+        // The incremental at 4 holds the changes from the layers of both 2 and 4
+        let bank3 = Bank::new_from_parent_with_bank_forks(bank_forks.as_ref(), bank2, leader, 3);
+        bank3
+            .transfer(lamports_to_transfer, &mint_keypair, &key2.pubkey())
+            .unwrap();
+        bank3.fill_bank_with_ticks_for_tests();
+        let bank4 = Bank::new_from_parent_with_bank_forks(bank_forks.as_ref(), bank3, leader, 4);
+        bank4.fill_bank_with_ticks_for_tests();
+        bank4.set_block_id(Some(BlockId::default()));
+        root_and_seal(&bank4);
+        let incremental_snapshot_archive_info =
+            bank_to_incremental_snapshot_archive(&snapshot_config, &bank4, full_snapshot_slot)
+                .unwrap();
+        assert_from_hot_index(&bank4);
+        let (restored_bank4, _restored_dir4) = restore(&incremental_snapshot_archive_info);
+        assert_eq!(restored_bank4, *bank4);
+        assert!(restored_bank4.get_account(&key1.pubkey()).is_none());
+
+        // Start from the snapshots at 2 as a validator does, seeding the hot index with the
+        // changes since the full snapshot
+        let accounts_db = &restored_bank2.rc.accounts.accounts_db;
+        accounts_db.set_latest_full_snapshot_slot(full_snapshot_slot);
+        accounts_db.enable_hot_index(full_snapshot_slot);
+        let (restored_bank2, restored_bank_forks) = restored_bank2.wrap_with_bank_forks_for_tests();
+        let bank5 = Bank::new_from_parent_with_bank_forks(
+            restored_bank_forks.as_ref(),
+            restored_bank2,
+            leader,
+            5,
+        );
+        bank5
+            .transfer(lamports_to_transfer, &mint_keypair, &key1.pubkey())
+            .unwrap();
+        bank5.fill_bank_with_ticks_for_tests();
+        bank5.set_block_id(Some(BlockId::default()));
+        root_and_seal(&bank5);
+        let incremental_snapshot_archive_info =
+            bank_to_incremental_snapshot_archive(&snapshot_config, &bank5, full_snapshot_slot)
+                .unwrap();
+        assert_from_hot_index(&bank5);
+        let (restored_bank5, _restored_dir5) = restore(&incremental_snapshot_archive_info);
+        assert_eq!(restored_bank5, *bank5);
     }
 
     /// Regression test for https://github.com/anza-xyz/agave/issues/16905.

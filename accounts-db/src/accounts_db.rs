@@ -56,6 +56,8 @@ use {
         append_vec::{self, AppendVec},
         bank_id::BankId,
         contains::Contains,
+        hot_index::{HotEntry, HotIndex, HotLocation},
+        incremental_accounts::{IncrementalAccount, IncrementalAccounts, IncrementalSlot},
         is_zero_lamport::IsZeroLamport,
         partitioned_rewards::PartitionedEpochRewardsConfig,
         read_only_accounts_cache::ReadOnlyAccountsCache,
@@ -749,6 +751,9 @@ pub struct AccountsDb {
     /// Note, this is None if we're told to *not* take snapshots
     latest_full_snapshot_slot: SeqLock<Option<Slot>>,
 
+    /// The newest version of every account changed since the latest full snapshot
+    hot_index: HotIndex,
+
     /// The full snapshot slot we last swept for zero-lamport-single-ref shrink
     /// eligibility.
     last_swept_full_snapshot_slot: AtomicU64,
@@ -884,6 +889,7 @@ impl AccountsDb {
             accounts_file_provider: accounts_db_config.accounts_file_provider,
             use_direct_io: accounts_db_config.use_direct_io,
             latest_full_snapshot_slot: SeqLock::new(None),
+            hot_index: HotIndex::default(),
             last_swept_full_snapshot_slot: AtomicU64::new(0),
             max_cleaned_root: AtomicU64::new(0),
             best_ancient_slots_to_shrink: RwLock::default(),
@@ -2929,6 +2935,7 @@ impl AccountsDb {
             };
         flush_stats.accumulate(&flush_stats_aggressively);
 
+        let (hot_index_len, hot_index_layers) = self.hot_index.size();
         datapoint_info!(
             "accounts_db-flush_accounts_cache",
             ("total_new_cleaned_roots", total_new_cleaned_roots, i64),
@@ -2992,6 +2999,8 @@ impl AccountsDb {
                 flush_stats.disk_index_write_through_us.0,
                 i64
             ),
+            ("hot_index_len", hot_index_len, i64),
+            ("hot_index_layers", hot_index_layers, i64),
         );
     }
 
@@ -3516,6 +3525,10 @@ impl AccountsDb {
                 reclaim,
             );
         }
+        self.hot_index.flushed(
+            target_slot,
+            (0..infos.len()).map(|i| (accounts.pubkey(i), infos[i])),
+        );
         reclaims
     }
 
@@ -3536,6 +3549,13 @@ impl AccountsDb {
             self.accounts_index
                 .replace(target_slot, old_slot, pubkey, *info);
         }
+        self.hot_index.shrunk(
+            target_slot,
+            accounts
+                .slots_and_pubkeys()
+                .zip(infos)
+                .map(|((old_slot, pubkey), info)| (old_slot, pubkey, *info)),
+        );
     }
 
     fn should_not_shrink(alive_bytes: u64, total_bytes: u64) -> bool {
@@ -4120,11 +4140,20 @@ impl AccountsDb {
     /// Root a bank.  Rooted banks cannot be purged.
     pub fn add_root(&self, bank_id: BankId) -> AccountsAddRootTiming {
         let mut cache_time = Measure::start("cache_add_root");
-        let slot = self.accounts_cache.add_root(bank_id);
+        let root = self.accounts_cache.add_root(bank_id);
         cache_time.stop();
 
-        if let Some(slot) = slot {
+        if let Some((slot_cache, is_new_root)) = root {
+            let slot = slot_cache.slot();
             self.max_root.fetch_max(slot, Ordering::Relaxed);
+            if is_new_root {
+                self.hot_index.insert_root(
+                    slot,
+                    slot_cache
+                        .iter()
+                        .map(|item| (*item.key(), item.value().is_zero_lamport())),
+                );
+            }
         }
 
         AccountsAddRootTiming {
@@ -4164,6 +4193,144 @@ impl AccountsDb {
         *self.latest_full_snapshot_slot.lock_write() = Some(slot);
         self.latest_full_snapshot_slot_advanced_since_clean
             .store(true, Ordering::Release);
+    }
+
+    /// Seals the hot index at root `slot`, which a snapshot was just requested for. Must be called
+    /// before any later root is added.
+    pub fn seal_hot_index(&self, slot: Slot) {
+        self.hot_index.seal(slot);
+    }
+
+    /// Prepares the hot index for a full snapshot at `slot`: the snapshot holds every change up to
+    /// `slot`, so the hot index no longer needs them
+    pub fn hot_index_full_snapshot(&self, slot: Slot) {
+        self.hot_index.remove_sealed(slot);
+    }
+
+    /// Starts tracking changes since the full snapshot at `full_snapshot_slot` in the hot index,
+    /// seeded from the storages after it. Called at startup from snapshots, before any root is
+    /// added.
+    pub fn enable_hot_index(&self, full_snapshot_slot: Slot) {
+        let (storages, _slots) = self.get_storages(full_snapshot_slot + 1..);
+        let stored_pubkeys: Vec<_> = storages
+            .par_iter()
+            .map(|storage| {
+                let mut pubkeys = Vec::new();
+                storage
+                    .accounts
+                    .scan_pubkeys(|pubkey| pubkeys.push(*pubkey))
+                    .expect("must scan accounts storage");
+                (storage.slot(), pubkeys)
+            })
+            .collect();
+        // The newest slot each pubkey is stored in
+        let mut newest_stored = ahash::HashMap::<Pubkey, Slot>::new();
+        for (slot, pubkeys) in stored_pubkeys {
+            for pubkey in pubkeys {
+                let newest = newest_stored.entry(pubkey).or_insert(slot);
+                *newest = (*newest).max(slot);
+            }
+        }
+        let entries: Vec<_> = newest_stored
+            .into_par_iter()
+            .filter_map(|(pubkey, stored_slot)| {
+                // The index holds the account's current state, which a stored version may not be
+                let newest = self.accounts_index.get_and_then(&pubkey, |entry| {
+                    let newest = entry.and_then(|entry| {
+                        entry
+                            .slot_list_read_lock()
+                            .iter()
+                            .max_by_key(|(slot, _info)| *slot)
+                            .copied()
+                    });
+                    (false, newest)
+                });
+                let entry = match newest {
+                    Some((slot, _info)) if slot <= full_snapshot_slot => return None,
+                    Some((slot, info)) if info.is_zero_lamport() => HotEntry {
+                        slot,
+                        location: HotLocation::Tombstone,
+                    },
+                    Some((slot, info)) => HotEntry {
+                        slot,
+                        location: HotLocation::Stored {
+                            storage_slot: slot,
+                            info,
+                        },
+                    },
+                    None => HotEntry {
+                        slot: stored_slot,
+                        location: HotLocation::Tombstone,
+                    },
+                };
+                Some((pubkey, entry))
+            })
+            .collect();
+        info!(
+            "Hot index seeded with {} accounts changed since full snapshot slot \
+             {full_snapshot_slot}",
+            entries.len(),
+        );
+        self.hot_index.enable(full_snapshot_slot, entries);
+    }
+
+    /// Captures the accounts of an incremental snapshot at `slot` from the hot index, merging every
+    /// change since the full snapshot at `full_snapshot_slot`. Must be called after every root up
+    /// to `slot` is flushed.
+    ///
+    /// Returns None if the hot index doesn't hold every change since `full_snapshot_slot` up to
+    /// `slot`.
+    pub fn capture_incremental_accounts(
+        &self,
+        slot: Slot,
+        full_snapshot_slot: Slot,
+    ) -> Option<IncrementalAccounts> {
+        let (hot_full_snapshot_slot, entries) = self.hot_index.merge_sealed(slot)?;
+        if hot_full_snapshot_slot != full_snapshot_slot {
+            return None;
+        }
+        let mut accounts_by_slot = BTreeMap::<Slot, Vec<IncrementalAccount>>::new();
+        for (pubkey, entry) in entries {
+            let account = match entry.location {
+                HotLocation::Cached => {
+                    error!(
+                        "Hot index entry for {pubkey} at slot {} is cached, but every root up to \
+                         {slot} is flushed",
+                        entry.slot,
+                    );
+                    return None;
+                }
+                HotLocation::Stored { storage_slot, info } => {
+                    let Some(storage) = self
+                        .storage
+                        .get_account_storage_entry(storage_slot, info.store_id())
+                    else {
+                        error!(
+                            "Hot index entry for {pubkey} at slot {} is in storage {} at slot \
+                             {storage_slot}, which is missing",
+                            entry.slot,
+                            info.store_id(),
+                        );
+                        return None;
+                    };
+                    IncrementalAccount::Stored {
+                        storage,
+                        offset: info.offset(),
+                    }
+                }
+                HotLocation::Tombstone => IncrementalAccount::Tombstone(pubkey),
+            };
+            accounts_by_slot
+                .entry(entry.slot)
+                .or_default()
+                .push(account);
+        }
+        Some(IncrementalAccounts::new(
+            accounts_by_slot
+                .into_iter()
+                .map(|(slot, accounts)| IncrementalSlot::new(slot, accounts))
+                .collect(),
+        ))
     }
 
     /// Marks slots <= slot as already swept for zero-lamport-single-ref shrink eligibility

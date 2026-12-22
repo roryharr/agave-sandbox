@@ -162,6 +162,7 @@ impl SnapshotPackagerService {
                             snapshot_hash,
                             &bank_snapshot_info.snapshot_dir,
                             snapshot_package.snapshot_storages,
+                            snapshot_package.incremental_accounts,
                             snapshot_config,
                             &io_setup,
                         ) {
