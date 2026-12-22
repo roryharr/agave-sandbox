@@ -48,7 +48,7 @@ const MAX_IN_FLIGHT: u32 = 64;
 /// that arrive during the wait are not seen until it ends, so it is kept short.
 const COMPLETION_WAIT: Duration = Duration::from_micros(10);
 /// Experiment: how long each submit setting runs before the sweep moves to the next
-const SWEEP_STEP: Duration = Duration::from_secs(60 * 60);
+const SWEEP_STEP: Duration = Duration::from_secs(15 * 60);
 /// Experiment: the number of submit batch depths swept, 1 to 64 in powers of 2
 const SWEEP_NUM_DEPTHS: u64 = 7;
 /// Maximum number of pubkeys a pass takes from the queue. Completions are handled every
@@ -143,6 +143,8 @@ impl RingPrefetcher {
                 // nothing else to do, so wait briefly for a read to complete
                 self.pass_stats.num_submits += 1;
                 self.reader.submit_and_wait(COMPLETION_WAIT)?;
+                // the wait submitted any queued reads too
+                self.num_queued = 0;
             }
             self.submit_and_handle_completions()?;
             let pass_stats = mem::take(&mut self.pass_stats);
@@ -258,8 +260,11 @@ impl RingPrefetcher {
         Ok(())
     }
 
-    /// Submits the queued reads
+    /// Submits the queued reads, if there are any
     fn submit(&mut self) -> io::Result<()> {
+        if self.num_queued == 0 {
+            return Ok(());
+        }
         self.pass_stats.num_submits += 1;
         self.reader.submit()?;
         self.num_queued = 0;
