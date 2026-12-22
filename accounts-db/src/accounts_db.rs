@@ -4285,45 +4285,39 @@ impl AccountsDb {
         slot: Slot,
         full_snapshot_slot: Slot,
     ) -> Option<IncrementalAccounts> {
-        let found_cached = AtomicBool::new(false);
-        let (mut stored, mut tombstones): (Vec<_>, Vec<_>) = self
+        // Single threaded, to not take more than the background service's own thread
+        let (mut stored, mut tombstones, found_cached) = self
             .hot_index
             .merge_sealed(slot, |hot_full_snapshot_slot, entries| {
                 (hot_full_snapshot_slot == full_snapshot_slot).then(|| {
-                    entries
-                        .par_iter()
-                        .filter_map(|item| {
-                            let entry = item.value();
-                            match entry.location {
-                                HotLocation::Cached => {
-                                    found_cached.store(true, Ordering::Relaxed);
-                                    None
-                                }
-                                HotLocation::Stored { storage_slot, info } => {
-                                    Some(rayon::iter::Either::Left((
-                                        entry.slot,
-                                        storage_slot,
-                                        info.store_id(),
-                                        info.offset(),
-                                    )))
-                                }
-                                HotLocation::Tombstone => {
-                                    Some(rayon::iter::Either::Right((entry.slot, *item.key())))
-                                }
-                            }
-                        })
-                        .partition_map(|either| either)
+                    let mut stored = Vec::with_capacity(entries.len());
+                    let mut tombstones = Vec::new();
+                    let mut found_cached = false;
+                    for item in entries.iter() {
+                        let entry = item.value();
+                        match entry.location {
+                            HotLocation::Cached => found_cached = true,
+                            HotLocation::Stored { storage_slot, info } => stored.push((
+                                entry.slot,
+                                storage_slot,
+                                info.store_id(),
+                                info.offset(),
+                            )),
+                            HotLocation::Tombstone => tombstones.push((entry.slot, *item.key())),
+                        }
+                    }
+                    (stored, tombstones, found_cached)
                 })
             })
             .flatten()?;
-        if found_cached.load(Ordering::Relaxed) {
+        if found_cached {
             error!("A hot index entry is cached, but every root up to {slot} is flushed");
             return None;
         }
 
         // Sorting groups the accounts by slot and storage, with each storage's offsets ascending
-        stored.par_sort_unstable();
-        tombstones.par_sort_unstable_by_key(|(slot, _pubkey)| *slot);
+        stored.sort_unstable();
+        tombstones.sort_unstable_by_key(|(slot, _pubkey)| *slot);
         let mut slots = BTreeMap::<Slot, (Vec<_>, Vec<_>)>::new();
         for run in stored.chunk_by(|a, b| (a.0, a.1, a.2) == (b.0, b.1, b.2)) {
             let (slot, storage_slot, store_id, _offset) = run[0];
