@@ -9,7 +9,7 @@ use {
     dashmap::DashMap,
     solana_clock::Slot,
     solana_pubkey::Pubkey,
-    std::sync::RwLock,
+    std::sync::{Mutex, MutexGuard, RwLock},
 };
 
 /// Where the newest version of an account is
@@ -33,25 +33,33 @@ pub(crate) struct HotEntry {
     pub(crate) location: HotLocation,
 }
 
-#[derive(Debug, Default)]
-struct HotLayer {
-    /// The root this layer was sealed at, or None for the active layer
-    sealed_at: Option<Slot>,
-    entries: DashMap<Pubkey, HotEntry, ahash::RandomState>,
+type HotEntries = DashMap<Pubkey, HotEntry, ahash::RandomState>;
+
+#[derive(Debug)]
+struct SealedLayer {
+    /// The root this layer was sealed at
+    sealed_at: Slot,
+    entries: HotEntries,
 }
 
 #[derive(Debug, Default)]
-struct HotLayers {
-    /// Oldest first, and the last is the active layer. Empty until tracking starts, so nothing is
-    /// tracked when no snapshots are taken.
-    layers: Vec<HotLayer>,
+struct SealedLayers {
+    /// Oldest first
+    layers: Vec<SealedLayer>,
     /// The full snapshot slot the layers hold every change since, if known
     full_snapshot_slot: Option<Slot>,
 }
 
+/// Locks are taken in field order. Replay only takes `newly_sealed` and `active`, so it never
+/// waits on merging or copying the sealed layers for a snapshot.
 #[derive(Debug, Default)]
 pub(crate) struct HotIndex {
-    inner: RwLock<HotLayers>,
+    sealed: Mutex<SealedLayers>,
+    /// Layers sealed since `sealed` was last locked, oldest first, so sealing never waits on it
+    newly_sealed: Mutex<Vec<SealedLayer>>,
+    /// The changes since the newest seal. None until tracking starts, so nothing is tracked when
+    /// no snapshots are taken.
+    active: RwLock<Option<HotEntries>>,
 }
 
 impl HotIndex {
@@ -62,8 +70,8 @@ impl HotIndex {
         slot: Slot,
         accounts: impl IntoIterator<Item = (Pubkey, bool)>,
     ) {
-        let inner = self.inner.read().unwrap();
-        let Some(active) = inner.layers.last() else {
+        let active = self.active.read().unwrap();
+        let Some(active) = active.as_ref() else {
             return;
         };
         for (pubkey, is_zero_lamport) in accounts {
@@ -72,8 +80,29 @@ impl HotIndex {
             } else {
                 HotLocation::Cached
             };
-            active.entries.insert(pubkey, HotEntry { slot, location });
+            active.insert(pubkey, HotEntry { slot, location });
         }
+    }
+
+    /// Calls `f` with every layer, newest first, while no layer can be sealed
+    fn with_layers<R>(&self, f: impl FnOnce(&mut dyn Iterator<Item = &HotEntries>) -> R) -> R {
+        let mut sealed = self.sealed.lock().unwrap();
+        let mut newly_sealed = self.newly_sealed.lock().unwrap();
+        sealed.layers.append(&mut newly_sealed);
+        let active = self.active.read().unwrap();
+        let mut layers = active
+            .iter()
+            .chain(sealed.layers.iter().rev().map(|layer| &layer.entries));
+        f(&mut layers)
+    }
+
+    /// Locks the sealed layers, including the newly sealed ones
+    fn lock_sealed(&self) -> MutexGuard<'_, SealedLayers> {
+        let mut sealed = self.sealed.lock().unwrap();
+        sealed
+            .layers
+            .append(&mut self.newly_sealed.lock().unwrap());
+        sealed
     }
 
     /// Records that the cached versions at `slot` of `accounts` were flushed to storage
@@ -82,25 +111,27 @@ impl HotIndex {
         slot: Slot,
         accounts: impl IntoIterator<Item = (&'a Pubkey, AccountInfo)>,
     ) {
-        let layers = &self.inner.read().unwrap().layers;
-        if layers.is_empty() {
-            return;
-        }
-        for (pubkey, info) in accounts {
-            for layer in layers.iter().rev() {
-                if let Some(mut entry) = layer.entries.get_mut(pubkey)
-                    && entry.slot == slot
-                {
-                    if entry.location == HotLocation::Cached {
-                        entry.location = HotLocation::Stored {
-                            storage_slot: slot,
-                            info,
-                        };
+        self.with_layers(|layers| {
+            let layers: Vec<_> = layers.collect();
+            if layers.is_empty() {
+                return;
+            }
+            for (pubkey, info) in accounts {
+                for layer in &layers {
+                    if let Some(mut entry) = layer.get_mut(pubkey)
+                        && entry.slot == slot
+                    {
+                        if entry.location == HotLocation::Cached {
+                            entry.location = HotLocation::Stored {
+                                storage_slot: slot,
+                                info,
+                            };
+                        }
+                        break;
                     }
-                    break;
                 }
             }
-        }
+        })
     }
 
     /// Records that `accounts`, given as (storage slot, pubkey, new location), were moved by shrink
@@ -110,24 +141,26 @@ impl HotIndex {
         target_slot: Slot,
         accounts: impl IntoIterator<Item = (Slot, &'a Pubkey, AccountInfo)>,
     ) {
-        let layers = &self.inner.read().unwrap().layers;
-        if layers.is_empty() {
-            return;
-        }
-        for (old_slot, pubkey, info) in accounts {
-            for layer in layers.iter().rev() {
-                if let Some(mut entry) = layer.entries.get_mut(pubkey)
-                    && let HotLocation::Stored { storage_slot, .. } = entry.location
-                    && storage_slot == old_slot
-                {
-                    entry.location = HotLocation::Stored {
-                        storage_slot: target_slot,
-                        info,
-                    };
-                    break;
+        self.with_layers(|layers| {
+            let layers: Vec<_> = layers.collect();
+            if layers.is_empty() {
+                return;
+            }
+            for (old_slot, pubkey, info) in accounts {
+                for layer in &layers {
+                    if let Some(mut entry) = layer.get_mut(pubkey)
+                        && let HotLocation::Stored { storage_slot, .. } = entry.location
+                        && storage_slot == old_slot
+                    {
+                        entry.location = HotLocation::Stored {
+                            storage_slot: target_slot,
+                            info,
+                        };
+                        break;
+                    }
                 }
             }
-        }
+        })
     }
 
     /// Starts tracking changes since the full snapshot at `full_snapshot_slot`, from `entries`:
@@ -137,23 +170,27 @@ impl HotIndex {
         full_snapshot_slot: Slot,
         entries: impl IntoIterator<Item = (Pubkey, HotEntry)>,
     ) {
-        let mut inner = self.inner.write().unwrap();
-        assert!(inner.layers.is_empty(), "hot index is already tracking");
-        inner.layers.push(HotLayer {
-            sealed_at: None,
-            entries: entries.into_iter().collect(),
-        });
-        inner.full_snapshot_slot = Some(full_snapshot_slot);
+        let mut sealed = self.lock_sealed();
+        let mut active = self.active.write().unwrap();
+        assert!(
+            active.is_none() && sealed.layers.is_empty(),
+            "hot index is already tracking"
+        );
+        *active = Some(entries.into_iter().collect());
+        sealed.full_snapshot_slot = Some(full_snapshot_slot);
     }
 
     /// Seals the active layer at root `slot`, which a snapshot was just requested for, and starts
     /// tracking if it hasn't yet
     pub(crate) fn seal(&self, slot: Slot) {
-        let layers = &mut self.inner.write().unwrap().layers;
-        if let Some(active) = layers.last_mut() {
-            active.sealed_at = Some(slot);
+        let mut newly_sealed = self.newly_sealed.lock().unwrap();
+        let mut active = self.active.write().unwrap();
+        if let Some(entries) = active.replace(HotEntries::default()) {
+            newly_sealed.push(SealedLayer {
+                sealed_at: slot,
+                entries,
+            });
         }
-        layers.push(HotLayer::default());
     }
 
     /// Merges the layers sealed at or before `slot`, for an incremental snapshot at `slot`.
@@ -162,10 +199,10 @@ impl HotIndex {
     /// up to `slot`. Returns None if the hot index doesn't hold every change since a full
     /// snapshot up to `slot`.
     pub(crate) fn merge_sealed(&self, slot: Slot) -> Option<(Slot, Vec<(Pubkey, HotEntry)>)> {
-        let mut inner = self.inner.write().unwrap();
-        let num_sealed = Self::num_sealed_at_or_before(&inner.layers, slot);
+        let mut sealed = self.lock_sealed();
+        let num_sealed = Self::num_sealed_at_or_before(&sealed.layers, slot);
         if num_sealed > 1 {
-            let mut merged = inner
+            let mut merged = sealed
                 .layers
                 .drain(..num_sealed)
                 .collect::<Vec<_>>()
@@ -178,11 +215,11 @@ impl HotIndex {
                 }
                 base.sealed_at = layer.sealed_at;
             }
-            inner.layers.insert(0, base);
+            sealed.layers.insert(0, base);
         }
-        let full_snapshot_slot = inner.full_snapshot_slot?;
-        let base = inner.layers.first()?;
-        (base.sealed_at == Some(slot)).then(|| {
+        let full_snapshot_slot = sealed.full_snapshot_slot?;
+        let base = sealed.layers.first()?;
+        (base.sealed_at == slot).then(|| {
             let entries = base
                 .entries
                 .iter()
@@ -194,33 +231,38 @@ impl HotIndex {
 
     /// Drops the layers sealed at or before `slot`, which a full snapshot at `slot` now holds
     pub(crate) fn remove_sealed(&self, slot: Slot) {
-        let mut inner = self.inner.write().unwrap();
-        let num_sealed = Self::num_sealed_at_or_before(&inner.layers, slot);
-        inner.layers.drain(..num_sealed);
-        inner.full_snapshot_slot = Some(slot);
+        let mut sealed = self.lock_sealed();
+        let num_sealed = Self::num_sealed_at_or_before(&sealed.layers, slot);
+        sealed.layers.drain(..num_sealed);
+        sealed.full_snapshot_slot = Some(slot);
     }
 
-    fn num_sealed_at_or_before(layers: &[HotLayer], slot: Slot) -> usize {
+    fn num_sealed_at_or_before(layers: &[SealedLayer], slot: Slot) -> usize {
         layers
             .iter()
-            .take_while(|layer| layer.sealed_at.is_some_and(|sealed_at| sealed_at <= slot))
+            .take_while(|layer| layer.sealed_at <= slot)
             .count()
     }
 
     /// Returns the number of entries in all layers, and the number of layers
     pub(crate) fn size(&self) -> (usize, usize) {
-        let layers = &self.inner.read().unwrap().layers;
-        let len = layers.iter().map(|layer| layer.entries.len()).sum();
-        (len, layers.len())
+        self.with_layers(|layers| {
+            layers.fold((0, 0), |(len, num_layers), layer| {
+                (len + layer.len(), num_layers + 1)
+            })
+        })
     }
 
+    /// Returns `pubkey`'s entry in each layer, oldest first
     #[cfg(test)]
     fn get(&self, pubkey: &Pubkey) -> Vec<HotEntry> {
-        let layers = &self.inner.read().unwrap().layers;
-        layers
-            .iter()
-            .filter_map(|layer| layer.entries.get(pubkey).map(|entry| *entry))
-            .collect()
+        let mut entries: Vec<_> = self.with_layers(|layers| {
+            layers
+                .filter_map(|layer| layer.get(pubkey).map(|entry| *entry))
+                .collect()
+        });
+        entries.reverse();
+        entries
     }
 }
 
