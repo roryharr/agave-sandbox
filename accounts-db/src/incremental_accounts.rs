@@ -13,32 +13,32 @@ use {
     std::{io, sync::Arc},
 };
 
-#[derive(Debug)]
-pub(crate) enum IncrementalAccount {
-    /// The account at `offset` in `storage`
-    Stored {
-        storage: Arc<AccountStorageEntry>,
-        offset: Offset,
-    },
-    /// The account was closed
-    Tombstone(Pubkey),
-}
-
 /// The accounts of an incremental snapshot written in one slot
 #[derive(Debug)]
 pub struct IncrementalSlot {
     slot: Slot,
-    accounts: Vec<IncrementalAccount>,
+    /// The storages holding the accounts, each with their offsets in ascending order
+    stored: Vec<(Arc<AccountStorageEntry>, Vec<Offset>)>,
+    /// The accounts that were closed
+    tombstones: Vec<Pubkey>,
 }
 
 impl IncrementalSlot {
-    pub(crate) fn new(slot: Slot, mut accounts: Vec<IncrementalAccount>) -> Self {
+    pub(crate) fn new(
+        slot: Slot,
+        mut stored: Vec<(Arc<AccountStorageEntry>, Vec<Offset>)>,
+        tombstones: Vec<Pubkey>,
+    ) -> Self {
         // Read each storage in offset order
-        accounts.sort_unstable_by_key(|account| match account {
-            IncrementalAccount::Stored { storage, offset } => (0, storage.id(), *offset),
-            IncrementalAccount::Tombstone(_) => (1, 0, 0),
-        });
-        Self { slot, accounts }
+        for (_storage, offsets) in &mut stored {
+            offsets.sort_unstable();
+        }
+        stored.sort_unstable_by_key(|(storage, _offsets)| storage.id());
+        Self {
+            slot,
+            stored,
+            tombstones,
+        }
     }
 
     pub fn slot(&self) -> Slot {
@@ -46,38 +46,35 @@ impl IncrementalSlot {
     }
 
     pub fn len(&self) -> usize {
-        self.accounts.len()
+        let num_stored: usize = self.stored.iter().map(|(_, offsets)| offsets.len()).sum();
+        num_stored + self.tombstones.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.accounts.is_empty()
+        self.len() == 0
     }
 
     /// Writes the accounts as AppendVec records, the format of storages in snapshot archives.
     /// A closed account is written as a zero-lamport account.
     pub fn write_to(&self, output: impl io::Write) -> io::Result<()> {
         let mut writer = AppendVecAccountWriter::new(output);
-        for account in &self.accounts {
-            match account {
-                IncrementalAccount::Stored { storage, offset } => {
-                    storage
-                        .accounts
-                        .get_stored_account_callback(*offset, |stored| {
-                            writer.write_account(&stored)
-                        })
-                        .map_err(io::Error::other)??;
-                }
-                IncrementalAccount::Tombstone(pubkey) => {
-                    writer.write_account(&StoredAccountInfo {
-                        pubkey,
-                        lamports: 0,
-                        owner: &Pubkey::default(),
-                        data: &[],
-                        executable: false,
-                        rent_epoch: 0,
-                    })?;
-                }
+        for (storage, offsets) in &self.stored {
+            for offset in offsets {
+                storage
+                    .accounts
+                    .get_stored_account_callback(*offset, |stored| writer.write_account(&stored))
+                    .map_err(io::Error::other)??;
             }
+        }
+        for pubkey in &self.tombstones {
+            writer.write_account(&StoredAccountInfo {
+                pubkey,
+                lamports: 0,
+                owner: &Pubkey::default(),
+                data: &[],
+                executable: false,
+                rent_epoch: 0,
+            })?;
         }
         writer.flush()
     }

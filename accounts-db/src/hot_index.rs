@@ -33,7 +33,7 @@ pub(crate) struct HotEntry {
     pub(crate) location: HotLocation,
 }
 
-type HotEntries = DashMap<Pubkey, HotEntry, ahash::RandomState>;
+pub(crate) type HotEntries = DashMap<Pubkey, HotEntry, ahash::RandomState>;
 
 #[derive(Debug)]
 struct SealedLayer {
@@ -195,10 +195,14 @@ impl HotIndex {
 
     /// Merges the layers sealed at or before `slot`, for an incremental snapshot at `slot`.
     ///
-    /// Returns the full snapshot slot and the newest version of every account changed since it,
-    /// up to `slot`. Returns None if the hot index doesn't hold every change since a full
-    /// snapshot up to `slot`.
-    pub(crate) fn merge_sealed(&self, slot: Slot) -> Option<(Slot, Vec<(Pubkey, HotEntry)>)> {
+    /// Calls `f` with the full snapshot slot and the newest version of every account changed
+    /// since it, up to `slot`. Flushing and shrinking wait for `f`, but replay doesn't. Returns
+    /// None if the hot index doesn't hold every change since a full snapshot up to `slot`.
+    pub(crate) fn merge_sealed<R>(
+        &self,
+        slot: Slot,
+        f: impl FnOnce(Slot, &HotEntries) -> R,
+    ) -> Option<R> {
         let mut sealed = self.lock_sealed();
         let num_sealed = Self::num_sealed_at_or_before(&sealed.layers, slot);
         if num_sealed > 1 {
@@ -219,14 +223,7 @@ impl HotIndex {
         }
         let full_snapshot_slot = sealed.full_snapshot_slot?;
         let base = sealed.layers.first()?;
-        (base.sealed_at == slot).then(|| {
-            let entries = base
-                .entries
-                .iter()
-                .map(|item| (*item.key(), *item.value()))
-                .collect();
-            (full_snapshot_slot, entries)
-        })
+        (base.sealed_at == slot).then(|| f(full_snapshot_slot, &base.entries))
     }
 
     /// Drops the layers sealed at or before `slot`, which a full snapshot at `slot` now holds
@@ -272,6 +269,17 @@ mod tests {
 
     fn info(offset: u32) -> AccountInfo {
         AccountInfo::new(StorageLocation::AccountsFile(0, offset), false)
+    }
+
+    /// Merges for an incremental at `slot`, returning the full snapshot slot and the entries
+    fn merge_sealed(hot: &HotIndex, slot: Slot) -> Option<(Slot, Vec<(Pubkey, HotEntry)>)> {
+        hot.merge_sealed(slot, |full_snapshot_slot, entries| {
+            let entries = entries
+                .iter()
+                .map(|item| (*item.key(), *item.value()))
+                .collect();
+            (full_snapshot_slot, entries)
+        })
     }
 
     #[test]
@@ -370,7 +378,7 @@ mod tests {
         assert_eq!(hot.size(), (4, 4));
 
         // The incremental at 2 merges the layers up to 2, but no full snapshot is known
-        assert_eq!(hot.merge_sealed(2), None);
+        assert_eq!(merge_sealed(&hot, 2), None);
         assert_eq!(hot.size(), (3, 3));
         assert_eq!(
             hot.get(&pubkey),
@@ -393,7 +401,7 @@ mod tests {
 
         // The incremental at 3 holds the changes since the full at 2
         hot.seal(4);
-        let (full_snapshot_slot, entries) = hot.merge_sealed(3).unwrap();
+        let (full_snapshot_slot, entries) = merge_sealed(&hot, 3).unwrap();
         assert_eq!(full_snapshot_slot, 2);
         assert_eq!(
             entries,
@@ -406,7 +414,7 @@ mod tests {
             )]
         );
         // Nothing was sealed at 5, as no snapshot was requested there
-        assert_eq!(hot.merge_sealed(5), None);
+        assert_eq!(merge_sealed(&hot, 5), None);
     }
 
     #[test]
@@ -419,6 +427,6 @@ mod tests {
         };
         hot.enable(4, [(pubkey, entry)]);
         hot.seal(6);
-        assert_eq!(hot.merge_sealed(6), Some((4, vec![(pubkey, entry)])));
+        assert_eq!(merge_sealed(&hot, 6), Some((4, vec![(pubkey, entry)])));
     }
 }

@@ -57,7 +57,7 @@ use {
         bank_id::BankId,
         contains::Contains,
         hot_index::{HotEntry, HotIndex, HotLocation},
-        incremental_accounts::{IncrementalAccount, IncrementalAccounts, IncrementalSlot},
+        incremental_accounts::{IncrementalAccounts, IncrementalSlot},
         is_zero_lamport::IsZeroLamport,
         partitioned_rewards::PartitionedEpochRewardsConfig,
         read_only_accounts_cache::ReadOnlyAccountsCache,
@@ -4285,52 +4285,80 @@ impl AccountsDb {
         slot: Slot,
         full_snapshot_slot: Slot,
     ) -> Option<IncrementalAccounts> {
-        let (hot_full_snapshot_slot, entries) = self.hot_index.merge_sealed(slot)?;
-        if hot_full_snapshot_slot != full_snapshot_slot {
+        /// The accounts written in one slot: offsets by (storage slot, storage id), and closed
+        /// accounts
+        #[derive(Default)]
+        struct SlotGroup {
+            stored: ahash::HashMap<(Slot, AccountsFileId), Vec<Offset>>,
+            tombstones: Vec<Pubkey>,
+        }
+        type Groups = ahash::HashMap<Slot, SlotGroup>;
+        fn merge(mut groups: Groups, other: Groups) -> Groups {
+            for (slot, other) in other {
+                let group = groups.entry(slot).or_default();
+                for (storage, offsets) in other.stored {
+                    group.stored.entry(storage).or_default().extend(offsets);
+                }
+                group.tombstones.extend(other.tombstones);
+            }
+            groups
+        }
+
+        let found_cached = AtomicBool::new(false);
+        let groups = self
+            .hot_index
+            .merge_sealed(slot, |hot_full_snapshot_slot, entries| {
+                (hot_full_snapshot_slot == full_snapshot_slot).then(|| {
+                    entries
+                        .par_iter()
+                        .fold(Groups::default, |mut groups, item| {
+                            let entry = item.value();
+                            let group = groups.entry(entry.slot).or_default();
+                            match entry.location {
+                                HotLocation::Cached => found_cached.store(true, Ordering::Relaxed),
+                                HotLocation::Stored { storage_slot, info } => group
+                                    .stored
+                                    .entry((storage_slot, info.store_id()))
+                                    .or_default()
+                                    .push(info.offset()),
+                                HotLocation::Tombstone => group.tombstones.push(*item.key()),
+                            }
+                            groups
+                        })
+                        .reduce(Groups::default, merge)
+                })
+            })
+            .flatten()?;
+        if found_cached.load(Ordering::Relaxed) {
+            error!("A hot index entry is cached, but every root up to {slot} is flushed");
             return None;
         }
-        let mut accounts_by_slot = BTreeMap::<Slot, Vec<IncrementalAccount>>::new();
-        for (pubkey, entry) in entries {
-            let account = match entry.location {
-                HotLocation::Cached => {
-                    error!(
-                        "Hot index entry for {pubkey} at slot {} is cached, but every root up to \
-                         {slot} is flushed",
-                        entry.slot,
-                    );
-                    return None;
-                }
-                HotLocation::Stored { storage_slot, info } => {
-                    let Some(storage) = self
-                        .storage
-                        .get_account_storage_entry(storage_slot, info.store_id())
-                    else {
-                        error!(
-                            "Hot index entry for {pubkey} at slot {} is in storage {} at slot \
-                             {storage_slot}, which is missing",
-                            entry.slot,
-                            info.store_id(),
-                        );
-                        return None;
-                    };
-                    IncrementalAccount::Stored {
-                        storage,
-                        offset: info.offset(),
-                    }
-                }
-                HotLocation::Tombstone => IncrementalAccount::Tombstone(pubkey),
-            };
-            accounts_by_slot
-                .entry(entry.slot)
-                .or_default()
-                .push(account);
-        }
-        Some(IncrementalAccounts::new(
-            accounts_by_slot
-                .into_iter()
-                .map(|(slot, accounts)| IncrementalSlot::new(slot, accounts))
-                .collect(),
-        ))
+
+        let slots: Option<Vec<_>> = groups
+            .into_par_iter()
+            .map(|(slot, group)| {
+                let stored = group
+                    .stored
+                    .into_iter()
+                    .map(|((storage_slot, store_id), offsets)| {
+                        let storage = self
+                            .storage
+                            .get_account_storage_entry(storage_slot, store_id);
+                        if storage.is_none() {
+                            error!(
+                                "Storage {store_id} at slot {storage_slot} of a hot index entry \
+                                 is missing"
+                            );
+                        }
+                        Some((storage?, offsets))
+                    })
+                    .collect::<Option<_>>()?;
+                Some(IncrementalSlot::new(slot, stored, group.tombstones))
+            })
+            .collect();
+        let mut slots = slots?;
+        slots.sort_unstable_by_key(IncrementalSlot::slot);
+        Some(IncrementalAccounts::new(slots))
     }
 
     /// Marks slots <= slot as already swept for zero-lamport-single-ref shrink eligibility
