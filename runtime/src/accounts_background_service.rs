@@ -250,7 +250,6 @@ impl SnapshotRequestHandler {
             // zero lamport accounts.  We are handling a full snapshot request here, and
             // since taking a snapshot is not allowed to fail, we can update accounts-db now.
             accounts_db.set_latest_full_snapshot_slot(snapshot_root_bank.slot());
-            accounts_db.hot_index_full_snapshot(snapshot_root_bank.slot());
         }
 
         let mut flush_accounts_cache_time = Measure::start("flush_accounts_cache_time");
@@ -273,6 +272,12 @@ impl SnapshotRequestHandler {
                     .expect("Roots have been flushed")
         );
         flush_accounts_cache_time.stop();
+
+        if snapshot_kind.is_full_snapshot() {
+            // Every change up to the snapshot slot is flushed, so the hot index can merge them
+            // into the main index
+            accounts_db.hot_index_full_snapshot(snapshot_root_bank.slot());
+        }
 
         let mut clean_time = Measure::start("clean_time");
         snapshot_root_bank.sweep_accounts();

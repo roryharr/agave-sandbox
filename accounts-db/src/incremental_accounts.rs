@@ -46,6 +46,11 @@ impl IncrementalSlot {
         self.slot
     }
 
+    /// The accounts closed in this slot
+    pub fn tombstones(&self) -> &[Pubkey] {
+        &self.tombstones
+    }
+
     pub fn len(&self) -> usize {
         let num_stored: usize = self.stored.iter().map(|(_, offsets)| offsets.len()).sum();
         num_stored + self.tombstones.len()

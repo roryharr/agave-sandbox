@@ -29,7 +29,6 @@ use {
         AccountSharedData, ReadableAccount, WritableAccount, state_traits::StateMutWincode as _,
     },
     solana_clap_utils::{
-        hidden_unless_forced,
         input_parsers::{cluster_type_of, pubkey_of, pubkeys_of},
         input_validators::{
             is_parsable, is_pubkey, is_pubkey_or_keypair, is_slot, is_valid_percentage,
@@ -72,7 +71,6 @@ use {
         inflation_rewards::points::InflationPointCalculationEvent,
         installed_scheduler_pool::BankWithScheduler,
         snapshot_bank_utils,
-        snapshot_minimizer::SnapshotMinimizer,
         stake_utils,
         transaction_execution::{TransactionStatusMessage, TransactionStatusSender},
     },
@@ -515,33 +513,6 @@ fn compute_slot_cost(
     Ok(())
 }
 
-/// Finds the accounts needed to replay slots `snapshot_slot` to `ending_slot`.
-/// Removes all other accounts from accounts_db, and updates the accounts hash
-/// and capitalization. This is used by the --minimize option in create-snapshot
-/// Returns true if the minimized snapshot may be incomplete.
-fn minimize_bank_for_snapshot(
-    blockstore: &Blockstore,
-    bank: &Bank,
-    snapshot_slot: Slot,
-    ending_slot: Slot,
-    should_recalculate_accounts_lt_hash: bool,
-) -> bool {
-    let ((transaction_account_set, possibly_incomplete), transaction_accounts_measure) = measure_time!(
-        blockstore.get_accounts_used_in_range(bank, snapshot_slot, ending_slot),
-        "get transaction accounts"
-    );
-    let total_accounts_len = transaction_account_set.len();
-    info!("Added {total_accounts_len} accounts from transactions. {transaction_accounts_measure}");
-
-    SnapshotMinimizer::minimize(
-        bank,
-        snapshot_slot,
-        transaction_account_set,
-        should_recalculate_accounts_lt_hash,
-    );
-    possibly_incomplete
-}
-
 fn assert_capitalization(bank: &Bank) {
     let calculated = bank.calculate_capitalization_for_tests();
     let expected = bank.capitalization();
@@ -818,7 +789,6 @@ fn create_snapshot(ledger_path: PathBuf, arg_matches: &ArgMatches<'_>) {
         });
 
     let is_incremental = arg_matches.is_present("incremental");
-    let is_minimized = arg_matches.is_present("minimized");
     let output_directory =
         value_t!(arg_matches, "output_directory", PathBuf).unwrap_or_else(|_| {
             let snapshot_archive_path = value_t!(arg_matches, "snapshots", String)
@@ -925,30 +895,9 @@ fn create_snapshot(ledger_path: PathBuf, arg_matches: &ArgMatches<'_>) {
     }
     process_options.halt_at_slot = Some(snapshot_slot);
 
-    let ending_slot = if is_minimized {
-        let ending_slot = value_t_or_exit!(arg_matches, "ending_slot", Slot);
-        if ending_slot <= snapshot_slot {
-            eprintln!(
-                "Error: ending_slot ({ending_slot}) must be greater than snapshot_slot \
-                 ({snapshot_slot})"
-            );
-            exit(1);
-        }
-
-        Some(ending_slot)
-    } else {
-        None
-    };
-
     let enable_capitalization_change = arg_matches.is_present("enable_capitalization_change");
 
-    let snapshot_type_str = if is_incremental {
-        "incremental "
-    } else if is_minimized {
-        "minimized "
-    } else {
-        ""
-    };
+    let snapshot_type_str = if is_incremental { "incremental " } else { "" };
 
     info!(
         "Creating {}snapshot of slot {} in {}",
@@ -1319,19 +1268,6 @@ fn create_snapshot(ledger_path: PathBuf, arg_matches: &ArgMatches<'_>) {
         bank
     };
 
-    let minimize_snapshot_possibly_incomplete = if is_minimized {
-        warn!("Creating minimized snapshots (i.e. `--minimized`) is deprecated.");
-        minimize_bank_for_snapshot(
-            &blockstore,
-            &bank,
-            snapshot_slot,
-            ending_slot.unwrap(),
-            arg_matches.is_present("recalculate_accounts_lt_hash"),
-        )
-    } else {
-        false
-    };
-
     println!(
         "Creating a version {} {}snapshot of slot {}",
         snapshot_version,
@@ -1399,28 +1335,6 @@ fn create_snapshot(ledger_path: PathBuf, arg_matches: &ArgMatches<'_>) {
             bank.hash(),
             full_snapshot_archive_info.path().display(),
         );
-
-        if is_minimized {
-            let starting_epoch = bank.epoch_schedule().get_epoch(snapshot_slot);
-            let ending_epoch = bank.epoch_schedule().get_epoch(ending_slot.unwrap());
-            if starting_epoch != ending_epoch {
-                warn!(
-                    "Minimized snapshot range crosses epoch boundary ({} to {}). Bank hashes \
-                     after {} will not match replays from a full snapshot",
-                    starting_epoch,
-                    ending_epoch,
-                    bank.epoch_schedule().get_last_slot_in_epoch(starting_epoch)
-                );
-            }
-
-            if minimize_snapshot_possibly_incomplete {
-                warn!(
-                    "Minimized snapshot may be incomplete due to missing accounts from CPI'd \
-                     address lookup table extensions. This may lead to mismatched bank hashes \
-                     while replaying."
-                );
-            }
-        }
     }
 
     if let Some(msg) = capitalization_message {
@@ -2064,48 +1978,6 @@ fn main() {
                              be used as the base for the incremental snapshot.",
                         )
                         .conflicts_with("no_snapshot"),
-                )
-                .arg(
-                    // deprecated in v4.5.0
-                    Arg::with_name("minimized")
-                        .long("minimized")
-                        .takes_value(false)
-                        .help(
-                            "DEPRECATED: Create a minimized snapshot instead of a full snapshot. \
-                             This snapshot will only include information needed to replay the \
-                             ledger from the snapshot slot to the ending slot.",
-                        )
-                        .hidden(hidden_unless_forced())
-                        .conflicts_with("incremental")
-                        .requires("ending_slot"),
-                )
-                .arg(
-                    // deprecated in v4.5.0
-                    Arg::with_name("ending_slot")
-                        .long("ending-slot")
-                        .takes_value(true)
-                        .value_name("ENDING_SLOT")
-                        .help("DEPRECATED: Ending slot for minimized snapshot creation")
-                        .hidden(hidden_unless_forced()),
-                )
-                .arg(
-                    // deprecated in v4.5.0
-                    Arg::with_name("recalculate_accounts_lt_hash")
-                        .long("recalculate-accounts-lt-hash")
-                        .takes_value(false)
-                        .help(
-                            "DEPRECATED: Recalculate the accounts lt hash for minimized snapshots",
-                        )
-                        .long_help(
-                            "DEPRECATED: Recalculate the accounts lt hash for minimized \
-                             snapshots. Without this flag, loading the minimized snapshot will \
-                             fail startup accounts verification because the accounts lt hash will \
-                             not match due to the pruned account state. If not recalculating the \
-                             accounts lt hash, pass `--accounts-db-skip-initial-hash-calculation` \
-                             to `leder-tool verify` in order to bypass this check.",
-                        )
-                        .hidden(hidden_unless_forced())
-                        .requires("minimized"),
                 )
                 .arg(
                     Arg::with_name("snapshot_archive_format")

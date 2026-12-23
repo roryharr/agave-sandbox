@@ -34,7 +34,6 @@ pub mod serde_snapshot;
 pub mod slot_params;
 pub mod snapshot_bank_utils;
 pub mod snapshot_controller;
-pub mod snapshot_minimizer;
 pub mod snapshot_package;
 pub mod snapshot_utils;
 #[cfg(not(feature = "dev-context-only-utils"))]

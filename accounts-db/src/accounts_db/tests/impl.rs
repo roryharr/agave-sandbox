@@ -120,7 +120,7 @@ fn test_generate_index_duplicates_within_slot_open() {
     store.write_accounts(&storable_accounts).unwrap();
     db.storage.insert(Arc::new(store));
 
-    assert!(!db.accounts_index.contains(&pubkey));
+    assert!(!db.newest_stored_for_tests(&pubkey).is_some());
     db.generate_index(None, false, &[]);
 }
 
@@ -139,7 +139,7 @@ fn test_generate_index_duplicates_within_slot_closed() {
     store.write_accounts(&(slot, accounts.as_slice())).unwrap();
     db.storage.insert(Arc::new(store));
 
-    assert!(!db.accounts_index.contains(&pubkey));
+    assert!(!db.newest_stored_for_tests(&pubkey).is_some());
     db.generate_index(None, false, &[]);
 }
 
@@ -231,9 +231,9 @@ fn test_generate_index_with_load_limit() {
     db.generate_index(Some(2), true, &[]);
 
     // The oldest two storages are indexed, and the newest is dropped from the storage map.
-    assert!(db.accounts_index.contains(&pubkeys[0]));
-    assert!(db.accounts_index.contains(&pubkeys[1]));
-    assert!(!db.accounts_index.contains(&pubkeys[2]));
+    assert!(db.newest_stored_for_tests(&pubkeys[0]).is_some());
+    assert!(db.newest_stored_for_tests(&pubkeys[1]).is_some());
+    assert!(!db.newest_stored_for_tests(&pubkeys[2]).is_some());
     assert_eq!(db.storage.all_slots().len(), 2);
     assert!(db.storage.get_slot_storage_entry(2).is_none());
 }
@@ -251,13 +251,13 @@ fn test_generate_index_for_single_ref_zero_lamport_slot() {
     append_vec.write_accounts(&storable_accounts).unwrap();
     let append_vec = Arc::new(append_vec);
     db.storage.insert(Arc::clone(&append_vec));
-    assert!(!db.accounts_index.contains(&pubkey));
+    assert!(!db.newest_stored_for_tests(&pubkey).is_some());
     let result = db.generate_index(None, false, &[]);
 
     // Startup finalizes the zero-lamport account: the index entry is deleted, and the storage,
     // holding only a tombstone older than any full snapshot, is removed.
     assert_eq!(result.accounts_data_len, 0);
-    assert!(!db.accounts_index.contains(&pubkey));
+    assert!(!db.newest_stored_for_tests(&pubkey).is_some());
     assert!(db.storage.get_slot_storage_entry(slot0).is_none());
 }
 
@@ -565,66 +565,6 @@ fn test_flush_slots_with_reclaim_old_slots() {
     assert!(accounts.storage.get_slot_storage_entry(new_slot).is_some());
 }
 
-/// With write-through enabled, a pubkey that is hot-written across multiple cached
-/// slots must not be written through to disk until the *last* cached slot leaves the
-/// cache.
-#[test]
-fn test_flush_defers_write_through_until_all_cached_slots_drop() {
-    // Build an AccountsDb whose index has IndexLimit::Threshold so write-through is enabled.
-    let db = AccountsDb::new_for_tests_with_config(
-        Vec::new(),
-        AccountsDbConfig {
-            index: Some(AccountsIndexConfig {
-                index_limit: IndexLimit::Threshold(IndexLimitThreshold {
-                    num_bytes: 25_000_000_000,
-                    num_entries_overhead: 1,
-                    num_entries_to_evict: 1,
-                }),
-                ..ACCOUNTS_INDEX_CONFIG_FOR_TESTING
-            }),
-            ..DEFAULT_ACCOUNTS_DB_CONFIG
-        },
-    );
-
-    let pubkey = Pubkey::new_unique();
-    let account = AccountSharedData::empty(1, &Pubkey::default());
-
-    // Cache the same pubkey at three consecutive slots without flushing in between.
-    db.store_for_tests((0, [(&pubkey, &account)].as_slice()));
-    db.store_for_tests((1, [(&pubkey, &account)].as_slice()));
-    db.store_for_tests((2, [(&pubkey, &account)].as_slice()));
-
-    let immediate_disk_writes = || {
-        db.accounts_index
-            .stats()
-            .flush_entries_updated_on_disk_immediate
-            .load(Ordering::Relaxed)
-    };
-
-    let baseline_writes = immediate_disk_writes();
-
-    // Flush slot 0. Pubkey is still cached at slots 1 and 2, so remove_slot does
-    // not return it and try_write_through is never called, so no immediate disk
-    // write must fire.
-    db.add_root_and_flush_write_cache(0);
-    assert_eq!(immediate_disk_writes(), baseline_writes);
-
-    // Flush slot 1. Pubkey is still cached at slot 2, same story.
-    db.add_root_and_flush_write_cache(1);
-    assert_eq!(immediate_disk_writes(), baseline_writes);
-
-    // Flush slot 2. The pubkey is no longer in any cached slot, so the cache-drop
-    // loop in flush_slot_cache calls try_write_through. ReclaimOldSlots has
-    // collapsed the slot list to a single storage entry, so write-through fires
-    // and bumps the counter by exactly one.
-    db.add_root_and_flush_write_cache(2);
-    assert_eq!(
-        immediate_disk_writes(),
-        baseline_writes + 1,
-        "exactly one immediate disk write should have fired across all flushes",
-    );
-}
-
 /// With write-through disabled (the default, non-threshold index config) the cache-drop path
 /// must be a pure no-op: flushing a slot leaves the in-mem entry dirty and writes nothing
 /// through to disk. Guards the "disabled => old behavior preserved" contract for the most
@@ -652,66 +592,6 @@ fn test_flush_does_not_write_through_when_write_through_disabled() {
     // write_through_pubkeys short-circuits and no immediate disk write fires.
     db.add_root_and_flush_write_cache(0);
     assert_eq!(immediate_disk_writes(), baseline_writes);
-}
-
-/// The dead-slot purge path removes only the purged slot's index entries, so a pubkey with
-/// a surviving dirty single-ref entry at another slot must be written through once the purge
-/// drops its last cached slot.
-#[test]
-fn test_purge_unrooted_slot_writes_through_surviving_entry() {
-    let db = AccountsDb::new_for_tests_with_config(
-        Vec::new(),
-        AccountsDbConfig {
-            index: Some(AccountsIndexConfig {
-                index_limit: IndexLimit::Threshold(IndexLimitThreshold {
-                    num_bytes: 25_000_000_000,
-                    num_entries_overhead: 1,
-                    num_entries_to_evict: 1,
-                }),
-                ..ACCOUNTS_INDEX_CONFIG_FOR_TESTING
-            }),
-            ..DEFAULT_ACCOUNTS_DB_CONFIG
-        },
-    );
-    let pubkey = Pubkey::new_unique();
-    let account = AccountSharedData::empty(1, &Pubkey::default());
-
-    // Cache the pubkey at slot 0 (will be rooted + flushed) and slot 1 (stays unrooted/cached).
-    db.store_for_tests((0, [(&pubkey, &account)].as_slice()));
-    db.store_for_tests((1, [(&pubkey, &account)].as_slice()));
-
-    let is_dirty_in_mem = |pubkey: &Pubkey| -> bool {
-        db.accounts_index.get_and_then(pubkey, |entry| {
-            (false, entry.expect("entry should be in the index").dirty())
-        })
-    };
-    let immediate_disk_writes = || {
-        db.accounts_index
-            .stats()
-            .flush_entries_updated_on_disk_immediate
-            .load(Ordering::Relaxed)
-    };
-
-    // Flush slot 0. The pubkey is still cached at slot 1, so it does not leave the cache and
-    // write-through does not fire; its slot-0 storage entry is left dirty (slot list now has the
-    // uncached slot-0 entry plus the cached slot-1 entry).
-    let baseline_writes = immediate_disk_writes();
-    db.add_root_and_flush_write_cache(0);
-    assert!(
-        is_dirty_in_mem(&pubkey),
-        "dirty after flushing slot 0 while still cached at slot 1"
-    );
-    assert_eq!(immediate_disk_writes(), baseline_writes);
-
-    // Purge the unrooted slot 1 from the cache. `purge_slot_cache` removes only the slot-1
-    // entry, leaving the slot-0 entry as a single-ref dirty entry; the pubkey leaves the cache
-    // entirely, so the purge writes it through.
-    db.mark_banks_removed(&[(1, BankId::new(1))]);
-    db.purge_slot(BankId::new(1), false);
-    assert!(
-        !is_dirty_in_mem(&pubkey),
-        "should be clean after the purge writes through the surviving entry"
-    );
 }
 
 #[test]
@@ -780,29 +660,6 @@ fn test_purge_slot_keeps_other_bank_at_same_slot() {
         db.do_load_for_tests(&kept_ancestors, &key),
         Some((kept_account, slot))
     );
-}
-
-// Test that removing a rooted storage works correctly. This is behaviour specific to
-// the snapshot minimizer
-#[test]
-fn test_remove_slot_snapshot_minimizer() {
-    let db = AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG);
-    let rooted_slot = 9;
-    let key = Pubkey::default();
-    let account0 = AccountSharedData::empty(1, &key);
-    let ancestors = Ancestors::from(vec![rooted_slot]);
-    assert!(!db.contains(&key));
-    db.store_for_tests((rooted_slot, [(&key, &account0)].as_slice()));
-    db.add_root_and_flush_write_cache(rooted_slot);
-    assert!(db.storage.get_slot_storage_entry(rooted_slot).is_some());
-    assert!(db.contains(&key));
-    db.assert_load_account(rooted_slot, key, 1);
-
-    // Purge the slot
-    db.purge_slots_for_snapshot_minimizer([(&rooted_slot)].into_iter());
-    assert!(db.do_load_for_tests(&ancestors, &key).is_none());
-    assert!(db.storage.get_slot_storage_entry(rooted_slot).is_none());
-    assert!(!db.contains(&key));
 }
 
 fn update_accounts(accounts: &AccountsDb, pubkeys: &[Pubkey], slot: Slot, range: usize) {
@@ -1037,7 +894,7 @@ fn test_shrink_does_not_resurrect_dead_account() {
     // Slot 2: newer versions; flush reclaims the superseded slot 1 versions
     accounts.store_for_tests((2, [(&pubkey, &account), (&pubkey3, &account)].as_slice()));
     accounts.add_root_and_flush_write_cache(2);
-    assert_eq!(accounts.accounts_index.slot_list_len(&pubkey), 1);
+    assert_eq!(usize::from(accounts.newest_stored_for_tests(&pubkey).is_some()), 1);
 
     // Slot 3: the account dies
     accounts.store_for_tests((3, [(&pubkey, &zero_lamport_account)].as_slice()));
@@ -1073,6 +930,7 @@ fn test_reclaiming_last_live_account_purges_tombstone_only_storage() {
         [(&tombstone_pubkey, &account), (&live_pubkey, &account)].as_slice(),
     ));
     accounts.add_root_and_flush_write_cache(slot);
+    accounts.full_snapshot_for_tests(slot);
 
     // Turn tombstone_pubkey's account into a tombstone, as shrink's carry-forward leaves
     // it: index entry removed, offset recorded in the storage's tombstone set
@@ -1491,8 +1349,8 @@ fn test_clean_multiple_zero_lamport_slots() {
     accounts.add_root_and_flush_write_cache(2);
 
     // Both accounts are zero-lamport, so each was deleted from the index at flush.
-    assert_eq!(accounts.accounts_index.slot_list_len(&pubkey1), 0);
-    assert_eq!(accounts.accounts_index.slot_list_len(&pubkey2), 0);
+    assert_eq!(usize::from(accounts.newest_stored_for_tests(&pubkey1).is_some()), 0);
+    assert_eq!(usize::from(accounts.newest_stored_for_tests(&pubkey2).is_some()), 0);
 
     accounts.sweep_accounts_for_tests();
     // Slot 0 is cleared because both of its accounts were reclaimed by the tombstone flushes
@@ -1652,19 +1510,8 @@ fn test_accounts_db_purge_keep_live() {
     // since the store count will not be zero
     accounts.store_for_tests((current_slot, [(&pubkey2, &account2)].as_slice()));
     accounts.add_root_and_flush_write_cache(current_slot);
-    let ancestors = Ancestors::from(vec![accounts.max_root()]);
-    let (slot1, account_info1) = accounts
-        .accounts_index
-        .get_with_and_then(&pubkey, &ancestors, false, |slot_list_item| {
-            (slot_list_item.slot(), slot_list_item.info())
-        })
-        .unwrap();
-    let (slot2, account_info2) = accounts
-        .accounts_index
-        .get_with_and_then(&pubkey2, &ancestors, false, |slot_list_item| {
-            (slot_list_item.slot(), slot_list_item.info())
-        })
-        .unwrap();
+    let (slot1, account_info1) = accounts.newest_stored_for_tests(&pubkey).unwrap();
+    let (slot2, account_info2) = accounts.newest_stored_for_tests(&pubkey2).unwrap();
     assert_eq!(slot1, current_slot);
     assert_eq!(slot1, slot2);
     assert_eq!(account_info1.store_id(), account_info2.store_id());
@@ -1804,40 +1651,6 @@ fn test_scan_accounts_panics_if_flush_root_changes() {
     accounts_db.scan_accounts(&Ancestors::from(vec![slot]), |_| {
         accounts_db.flush_accounts_cache(true, Some(slot));
     });
-}
-
-#[test]
-fn test_cleanup_key_not_removed() {
-    let db = AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG);
-
-    let key = Pubkey::default();
-    let key0 = solana_pubkey::new_rand();
-    let account0 = AccountSharedData::empty(1, &key);
-
-    db.store_for_tests((0, [(&key0, &account0)].as_slice()));
-
-    let key1 = solana_pubkey::new_rand();
-    let account1 = AccountSharedData::empty(2, &key);
-    db.store_for_tests((1, [(&key1, &account1)].as_slice()));
-
-    db.print_accounts_stats("pre");
-
-    let slots: HashSet<Slot> = vec![1].into_iter().collect();
-    let purge_keys = [(key1, slots)];
-    let _ = db.purge_keys_exact(purge_keys);
-
-    let account2 = AccountSharedData::empty(3, &key);
-    db.store_for_tests((2, [(&key1, &account2)].as_slice()));
-
-    db.print_accounts_stats("post");
-    let ancestors = Ancestors::from(vec![2]);
-    assert_eq!(
-        db.do_load_for_tests(&ancestors, &key1)
-            .unwrap()
-            .0
-            .lamports(),
-        3
-    );
 }
 
 #[test]
@@ -2096,14 +1909,14 @@ fn do_full_clean_refcount(accounts: AccountsDb, store1_first: bool) {
     // B: Test multiple updates to pubkey1 in a single slot/storage
     current_slot += 1;
     assert_eq!(0, accounts.alive_account_count_in_slot(current_slot));
-    assert_eq!(accounts.accounts_index.slot_list_len(&pubkey1), 1);
+    assert_eq!(usize::from(accounts.newest_stored_for_tests(&pubkey1).is_some()), 1);
     accounts.store_for_tests((current_slot, [(&pubkey1, &account2)].as_slice()));
     accounts.store_for_tests((current_slot, [(&pubkey1, &account2)].as_slice()));
     accounts.add_root_and_flush_write_cache(current_slot);
     assert_eq!(1, accounts.alive_account_count_in_slot(current_slot));
     // Since flush with clean was used, the slot list len should still be one as the older entry
     // was marked obsolete
-    assert_eq!(accounts.accounts_index.slot_list_len(&pubkey1), 1);
+    assert_eq!(usize::from(accounts.newest_stored_for_tests(&pubkey1).is_some()), 1);
     accounts.add_root_and_flush_write_cache(current_slot);
 
     accounts.print_accounts_stats("Post-B pre-clean");
@@ -2115,12 +1928,12 @@ fn do_full_clean_refcount(accounts: AccountsDb, store1_first: bool) {
 
     // C: more updates to trigger clean of previous updates
     current_slot += 1;
-    assert_eq!(accounts.accounts_index.slot_list_len(&pubkey1), 1);
+    assert_eq!(usize::from(accounts.newest_stored_for_tests(&pubkey1).is_some()), 1);
     accounts.store_for_tests((current_slot, [(&pubkey1, &account3)].as_slice()));
     accounts.store_for_tests((current_slot, [(&pubkey2, &account3)].as_slice()));
     accounts.store_for_tests((current_slot, [(&pubkey3, &account4)].as_slice()));
     accounts.add_root_and_flush_write_cache(current_slot);
-    assert_eq!(accounts.accounts_index.slot_list_len(&pubkey1), 1);
+    assert_eq!(usize::from(accounts.newest_stored_for_tests(&pubkey1).is_some()), 1);
 
     info!("post C");
 
@@ -2149,9 +1962,9 @@ fn do_full_clean_refcount(accounts: AccountsDb, store1_first: bool) {
     assert_eq!(total_accounts, total_accounts_post_clean);
 
     // should clean all 3 pubkeys
-    assert_eq!(accounts.accounts_index.slot_list_len(&pubkey1), 0);
-    assert_eq!(accounts.accounts_index.slot_list_len(&pubkey2), 0);
-    assert_eq!(accounts.accounts_index.slot_list_len(&pubkey3), 0);
+    assert_eq!(usize::from(accounts.newest_stored_for_tests(&pubkey1).is_some()), 0);
+    assert_eq!(usize::from(accounts.newest_stored_for_tests(&pubkey2).is_some()), 0);
+    assert_eq!(usize::from(accounts.newest_stored_for_tests(&pubkey3).is_some()), 0);
 }
 
 // Setup 2 scenarios which try to differentiate between pubkey1 being in an
@@ -2183,6 +1996,8 @@ fn test_verify_index_small_dataset_detects_mismatch() {
 
     accounts.store_for_tests((slot, [(&pubkey, &account)].as_slice()));
     accounts.add_root_and_flush_write_cache(slot);
+    // Covered by the full snapshot, so only the main index has it
+    accounts.full_snapshot_for_tests(slot);
 
     // point the index entry at a slot that doesn't contain this pubkey
     accounts.accounts_index.get_and_then(&pubkey, |entry| {
@@ -2725,7 +2540,7 @@ fn test_store_clean_after_shrink() {
     accounts.sweep_accounts_for_tests();
 
     accounts.print_accounts_stats("post-clean");
-    assert_eq!(accounts.accounts_index.slot_list_len(&pubkey1), 0);
+    assert_eq!(usize::from(accounts.newest_stored_for_tests(&pubkey1).is_some()), 0);
 }
 
 #[test]
@@ -2811,7 +2626,7 @@ fn test_flush_purged_zero_lamport_account() {
     assert_eq!(storage.num_tombstones(), 0);
     assert!(!accounts.contains(&pubkey_purged));
     assert!(accounts.accounts_cache.contains_pubkey(&pubkey_cached));
-    assert!(accounts.accounts_index.contains(&pubkey_live));
+    assert!(accounts.newest_stored_for_tests(&pubkey_live).is_some());
 }
 
 #[test]
@@ -3487,10 +3302,10 @@ fn test_flush_cache_dont_clean_zero_lamport_account() {
     // `zero_lamport_account_key` was deleted from the index at flush, so it has no slot list
     // entries. `other_account_key` stays alive in slot 0.
     assert_eq!(
-        db.accounts_index.slot_list_len(&zero_lamport_account_key),
+        usize::from(db.newest_stored_for_tests(&zero_lamport_account_key).is_some()),
         0
     );
-    assert_eq!(db.accounts_index.slot_list_len(&other_account_key), 1);
+    assert_eq!(usize::from(db.newest_stored_for_tests(&other_account_key).is_some()), 1);
 
     // The zero-lamport tombstone written to slot 2 is newer than the latest full snapshot, so
     // clean must retain its storage rather than dropping it.
@@ -3529,12 +3344,10 @@ fn test_alive_bytes() {
         .accounts
         .scan_accounts_without_data(|_offset, account| {
             let before_size = storage0.num_alive_bytes();
+            // Should only be one entry per key, since every key was only stored to slot 0
             let account_info = accounts_db
-                .accounts_index
-                .get_and_then(account.pubkey(), |entry| {
-                    // Should only be one entry per key, since every key was only stored to slot 0
-                    (false, *entry.unwrap().read_item())
-                });
+                .newest_stored_for_tests(account.pubkey())
+                .unwrap();
             assert_eq!(account_info.0, slot);
             let reclaims = [account_info];
             num_obsolete_accounts += reclaims.len();
@@ -4009,7 +3822,7 @@ fn test_shrink_unref() {
     // Slot list len for `account_key1` (account removed earlier by shrink)
     // should be 1, since it was only stored in slot 0 and 1, and slot 0
     // is now dead
-    assert_eq!(db.accounts_index.slot_list_len(&account_key1), 1);
+    assert_eq!(usize::from(db.newest_stored_for_tests(&account_key1).is_some()), 1);
 }
 
 #[test]
@@ -4071,7 +3884,7 @@ fn test_clean_drop_dead_storage_handle_zero_lamport_single_ref_accounts() {
     // account_key1 is a tombstone in slot 1. Because slot 1 still has one other
     // alive account, it is not completely dead, so clean won't drop it. Instead it is a candidate
     // for next round shrinking.
-    assert_eq!(db.accounts_index.slot_list_len(&account_key1), 0);
+    assert_eq!(usize::from(db.newest_stored_for_tests(&account_key1).is_some()), 0);
     assert_eq!(db.get_and_assert_single_storage(1).num_tombstones(), 1);
     assert!(db.shrink_candidate_slots.lock().unwrap().contains(&1));
 }
@@ -4236,6 +4049,7 @@ fn test_load_account_and_shrink_race() {
     dead_account.set_lamports(2);
     db.store_for_tests((slot + 1, [(&dead_pubkey, &dead_account)].as_slice()));
     db.add_root_and_flush_write_cache(slot + 1);
+    db.full_snapshot_for_tests(slot + 1);
 
     // Build the accessor under the index entry's lock, just as do_load does.
     let (loaded_slot, storage_location, mut accessor) = db
@@ -4558,7 +4372,7 @@ fn test_purge_alive_unrooted_slots_after_clean() {
     accounts.add_root_and_flush_write_cache(slot2);
 
     // Account is now a tombstone and has no slot list entries
-    assert_eq!(accounts.accounts_index.slot_list_len(&shared_key), 0);
+    assert_eq!(usize::from(accounts.newest_stored_for_tests(&shared_key).is_some()), 0);
 
     // The later rooted zero-lamport update to 'shared_key' can be purged
     // as there are no rooted ancestors
@@ -4567,7 +4381,7 @@ fn test_purge_alive_unrooted_slots_after_clean() {
     assert!(accounts.contains(&shared_key));
 
     // Account is no longer in the accounts index, only in the cache index
-    assert_eq!(accounts.accounts_index.slot_list_len(&shared_key), 0);
+    assert_eq!(usize::from(accounts.newest_stored_for_tests(&shared_key).is_some()), 0);
 
     // Simulate purge_slot() all from AccountsBackgroundService
     accounts.purge_slot(BankId::new(slot1), true);
@@ -4960,15 +4774,8 @@ fn test_shrink_collect_simple() {
                                 if is_zero_lamport(pubkey) {
                                     return;
                                 }
-                                let account_info = db
-                                    .accounts_index
-                                    .get_with_and_then(
-                                        pubkey,
-                                        &Ancestors::from(vec![slot5]),
-                                        false,
-                                        |slot_list_item| slot_list_item.info(),
-                                    )
-                                    .unwrap();
+                                let (_, account_info) =
+                                    db.newest_stored_for_tests(pubkey).unwrap();
                                 storage
                                     .obsolete_accounts
                                     .write()
@@ -5112,6 +4919,8 @@ fn test_shrink_collect_with_obsolete_accounts() {
 
     // Flush the cache
     db.add_root_and_flush_write_cache(slot);
+    // Purging below works on the main index
+    db.full_snapshot_for_tests(slot);
 
     let storage = db.get_and_assert_single_storage(slot);
     let ancestors = Ancestors::from(vec![db.max_root()]);
@@ -5295,7 +5104,7 @@ fn test_mark_obsolete_accounts_at_startup_purge_slot() {
     assert!(accounts_db.storage.get_slot_storage_entry(1).is_none());
 
     // Verify that the pubkey's slot list len is 1, at the newest slot
-    assert_eq!(accounts_db.accounts_index.slot_list_len(&pubkey1), 1);
+    assert_eq!(usize::from(accounts_db.newest_stored_for_tests(&pubkey1).is_some()), 1);
     assert_eq!(accounts_db.alive_account_count_in_slot(slots), 1);
 
     // Slot 0's version of pubkey1 is obsolete, leaving pubkey2 alive
@@ -5344,7 +5153,7 @@ fn test_generate_index_keeps_newest_version(use_disk_index: bool) {
 
     let result = db.generate_index(None, true, &[]);
 
-    assert_eq!(db.accounts_index.slot_list_len(&pubkey), 1);
+    assert_eq!(usize::from(db.newest_stored_for_tests(&pubkey).is_some()), 1);
     db.assert_load_account(3, pubkey, 3);
     // Only the newest version counts towards capitalization
     assert_eq!(result.calculated_capitalization, 3 + 10);
@@ -5392,8 +5201,8 @@ fn test_mark_obsolete_accounts_at_startup_multiple_bins() {
     assert!(accounts_db.storage.get_slot_storage_entry(1).is_some());
 
     // Verify that both pubkeys slot list lens are 1
-    assert_eq!(accounts_db.accounts_index.slot_list_len(&pubkey1), 1);
-    assert_eq!(accounts_db.accounts_index.slot_list_len(&pubkey2), 1);
+    assert_eq!(usize::from(accounts_db.newest_stored_for_tests(&pubkey1).is_some()), 1);
+    assert_eq!(usize::from(accounts_db.newest_stored_for_tests(&pubkey2).is_some()), 1);
     assert_eq!(accounts_db.alive_account_count_in_slot(1), 2);
 }
 
@@ -5416,7 +5225,7 @@ fn test_new_zero_lamport_accounts_skipped() {
         BankId::new(slot),
         &ancestors,
     );
-    assert!(!accounts_db.accounts_index.contains(&pubkey1));
+    assert!(!accounts_db.newest_stored_for_tests(&pubkey1).is_some());
     assert!(accounts_db.slot_cache_for_tests(slot).is_none());
 
     // 2. Insert a zero-lamport (pubkey1) together with non-zero lamport accounts
@@ -5435,7 +5244,7 @@ fn test_new_zero_lamport_accounts_skipped() {
         BankId::new(slot),
         &ancestors,
     );
-    assert!(!accounts_db.accounts_index.contains(&pubkey1));
+    assert!(!accounts_db.newest_stored_for_tests(&pubkey1).is_some());
     assert!(
         !accounts_db
             .slot_cache_for_tests(slot)
@@ -5444,14 +5253,14 @@ fn test_new_zero_lamport_accounts_skipped() {
     );
     // pubkey2 and pubkey3 are in the write cache but not the index; cache writes reach the
     // index only on flush.
-    assert!(!accounts_db.accounts_index.contains(&pubkey2));
+    assert!(!accounts_db.newest_stored_for_tests(&pubkey2).is_some());
     assert!(
         accounts_db
             .slot_cache_for_tests(slot)
             .unwrap()
             .contains_key(&pubkey2)
     );
-    assert!(!accounts_db.accounts_index.contains(&pubkey3));
+    assert!(!accounts_db.newest_stored_for_tests(&pubkey3).is_some());
     assert!(
         accounts_db
             .slot_cache_for_tests(slot)
@@ -5498,7 +5307,7 @@ fn test_new_zero_lamport_accounts_skipped() {
     accounts_db.add_root_and_flush_write_cache(slot);
 
     // Verify pubkey3 is no longer in the index
-    assert!(!accounts_db.accounts_index.contains(&pubkey3));
+    assert!(!accounts_db.newest_stored_for_tests(&pubkey3).is_some());
 }
 
 #[derive(Debug, Clone)]
@@ -5711,7 +5520,7 @@ fn test_do_load_returns_cache_value_for_cache_only_pubkey() {
     db.accounts_cache
         .store(slot, BankId::new(slot), &pubkey, account.clone());
     db.add_root_for_tests(slot);
-    assert!(!db.accounts_index.contains(&pubkey));
+    assert!(!db.newest_stored_for_tests(&pubkey).is_some());
 
     let ancestors = Ancestors::from(vec![slot]);
     assert_eq!(
@@ -5821,11 +5630,11 @@ fn test_load_from_hot_index() {
     let pubkey = Pubkey::new_unique();
     let closed = Pubkey::new_unique();
 
-    // Changed before tracking starts, so only in the main index
+    // Changed at or before the full snapshot slot, so only in the main index
     let account = AccountSharedData::empty(1, &owner);
     db.store_for_tests((0, [(&untracked, &account)].as_slice()));
     db.add_root_and_flush_write_cache(0);
-    db.seal_hot_index(0);
+    db.full_snapshot_for_tests(0);
 
     let account = AccountSharedData::empty(10, &owner);
     db.store_for_tests((1, [(&pubkey, &account), (&closed, &account)].as_slice()));
@@ -5862,4 +5671,128 @@ fn test_load_from_hot_index() {
     assert_eq!((account.lamports(), slot), (1, 0));
     assert_eq!(stats.num_loaded_from_index_storage.load(Ordering::Relaxed), 1);
     assert_eq!(stats.num_loaded_from_hot_index.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn test_main_index_changes_only_at_full_snapshot() {
+    let db = AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG);
+    let owner = Pubkey::default();
+    let changed = Pubkey::new_unique();
+    let created = Pubkey::new_unique();
+    let closed = Pubkey::new_unique();
+    let main_index_slot = |pubkey| {
+        db.accounts_index
+            .get_and_then(pubkey, |entry| (false, entry.map(|entry| entry.read_item().0)))
+    };
+
+    let account = AccountSharedData::empty(1, &owner);
+    db.store_for_tests((1, [(&changed, &account), (&closed, &account)].as_slice()));
+    db.add_root_and_flush_write_cache(1);
+    db.full_snapshot_for_tests(1);
+    assert_eq!(main_index_slot(&changed), Some(1));
+
+    let account = AccountSharedData::empty(2, &owner);
+    let zero = AccountSharedData::empty(0, &owner);
+    db.store_for_tests((
+        2,
+        [(&changed, &account), (&created, &account), (&closed, &zero)].as_slice(),
+    ));
+    db.add_root_and_flush_write_cache(2);
+
+    // Flushing changed only the hot index
+    assert_eq!(main_index_slot(&changed), Some(1));
+    assert_eq!(main_index_slot(&created), None);
+    assert_eq!(main_index_slot(&closed), Some(1));
+    db.assert_load_account(2, changed, 2);
+    db.assert_load_account(2, created, 2);
+    db.assert_not_load_account(2, closed);
+    // The versions at slot 1 were superseded all the same, so its storage is gone
+    assert!(db.storage.get_slot_storage_entry(1).is_none());
+    let ancestors = Ancestors::from(vec![2]);
+    assert_eq!(db.calculate_capitalization_at_startup_from_index(&ancestors), 4);
+
+    // The full snapshot merges them into the main index
+    db.full_snapshot_for_tests(2);
+    assert_eq!(main_index_slot(&changed), Some(2));
+    assert_eq!(main_index_slot(&created), Some(2));
+    assert_eq!(main_index_slot(&closed), None);
+    db.assert_load_account(2, changed, 2);
+    assert_eq!(db.calculate_capitalization_at_startup_from_index(&ancestors), 4);
+}
+
+#[test]
+fn test_startup_main_index_holds_full_snapshot_state() {
+    let db = AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG);
+    let owner = Pubkey::default();
+    let changed = Pubkey::new_unique();
+    let unchanged = Pubkey::new_unique();
+    let created = Pubkey::new_unique();
+    let closed = Pubkey::new_unique();
+    let full_snapshot_slot = 1;
+
+    // A full snapshot at slot 1 and an incremental at slot 2, as restored
+    let one = AccountSharedData::empty(1, &owner);
+    let two = AccountSharedData::empty(2, &owner);
+    let zero = AccountSharedData::empty(0, &owner);
+    insert_storage_for_tests(
+        &db,
+        1,
+        &[(&changed, &one), (&unchanged, &one), (&closed, &one)],
+    );
+    insert_storage_for_tests(&db, 2, &[(&changed, &two), (&created, &two), (&closed, &zero)]);
+    db.generate_index(None, false, &[]);
+    db.enable_hot_index(full_snapshot_slot);
+
+    let main_index_slot = |pubkey| {
+        db.accounts_index
+            .get_and_then(pubkey, |entry| (false, entry.map(|entry| entry.read_item().0)))
+    };
+    assert_eq!(main_index_slot(&changed), Some(1));
+    assert_eq!(main_index_slot(&unchanged), Some(1));
+    assert_eq!(main_index_slot(&created), None);
+    assert_eq!(main_index_slot(&closed), Some(1));
+
+    db.assert_load_account(2, changed, 2);
+    db.assert_load_account(2, unchanged, 1);
+    db.assert_load_account(2, created, 2);
+    db.assert_not_load_account(2, closed);
+    let ancestors = Ancestors::from(vec![2]);
+    assert_eq!(db.calculate_capitalization_at_startup_from_index(&ancestors), 5);
+
+    // The next full snapshot merges the changes
+    db.full_snapshot_for_tests(2);
+    assert_eq!(main_index_slot(&changed), Some(2));
+    assert_eq!(main_index_slot(&created), Some(2));
+    assert_eq!(main_index_slot(&closed), None);
+    assert_eq!(db.calculate_capitalization_at_startup_from_index(&ancestors), 5);
+}
+
+#[test]
+fn test_incremental_tombstones_only_for_accounts_at_full_snapshot() {
+    let db = AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG);
+    let owner = Pubkey::default();
+    let existing = Pubkey::new_unique();
+    let ephemeral = Pubkey::new_unique();
+    let one = AccountSharedData::empty(1, &owner);
+    let zero = AccountSharedData::empty(0, &owner);
+
+    db.store_for_tests((1, [(&existing, &one)].as_slice()));
+    db.add_root_and_flush_write_cache(1);
+    db.full_snapshot_for_tests(1);
+
+    // Both are closed after the full snapshot, but only one is in it
+    db.store_for_tests((2, [(&existing, &zero), (&ephemeral, &one)].as_slice()));
+    db.add_root_and_flush_write_cache(2);
+    db.store_for_tests((3, [(&ephemeral, &zero)].as_slice()));
+    db.add_root_and_flush_write_cache(3);
+    db.seal_hot_index(3);
+
+    let incremental = db.capture_incremental_accounts(3, 1).unwrap();
+    let tombstones: Vec<_> = incremental
+        .slots()
+        .iter()
+        .flat_map(|slot| slot.tombstones().iter().map(|pubkey| (slot.slot(), *pubkey)))
+        .collect();
+    assert_eq!(tombstones, [(2, existing)]);
+    assert_eq!(incremental.num_accounts(), 1);
 }

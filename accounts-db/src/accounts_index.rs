@@ -10,7 +10,6 @@ pub use bucket_map_holder::{
 use {
     crate::{
         ancestors::Ancestors,
-        contains::Contains,
         is_zero_lamport::IsZeroLamport,
         pubkey_bins::{PubkeyBinCalculator, PubkeyBinCalculatorBuilder},
     },
@@ -280,12 +279,6 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
         Self::is_visible(item.0, ancestors, max_root).then(|| callback(item.locked_item()))
     }
 
-    /// Is `pubkey` in the index?
-    #[cfg(feature = "dev-context-only-utils")]
-    pub(crate) fn contains(&self, pubkey: &Pubkey) -> bool {
-        self.get_and_then(pubkey, |entry| (false, entry.is_some()))
-    }
-
     /// Is `pubkey`, with `ancestors`, in the index?
     #[cfg(test)]
     fn contains_with(&self, pubkey: &Pubkey, ancestors: &Ancestors) -> bool {
@@ -325,10 +318,11 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
 
     /// Removes `pubkey` from the index if its version is in `slots_to_purge`, pushing the
     /// removed version into `reclaims`.
+    #[cfg(test)]
     pub(crate) fn purge_exact(
         &self,
         pubkey: &Pubkey,
-        slots_to_purge: impl for<'a> Contains<'a, Slot>,
+        slots_to_purge: impl for<'a> crate::contains::Contains<'a, Slot>,
         reclaims: &mut ReclaimsSlotList<T>,
     ) {
         let removed = self
@@ -613,6 +607,19 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
     pub fn replace(&self, new_slot: Slot, old_slot: Slot, pubkey: &Pubkey, account_info: T) {
         let map = self.get_bin(pubkey);
         map.replace(pubkey, (new_slot, account_info), old_slot);
+    }
+
+    /// Makes `(slot, account_info)` the entry for `pubkey`, whatever it was before
+    pub fn set(&self, slot: Slot, pubkey: &Pubkey, account_info: T) {
+        let mut reclaims = ReclaimsSlotList::new();
+        self.delete(pubkey, &mut reclaims);
+        self.upsert(slot, pubkey, account_info, &mut reclaims);
+    }
+
+    /// Replaces the entry for `pubkey` with `(new_slot, account_info)` if it is at `old_slot`
+    pub fn replace_if_at(&self, new_slot: Slot, old_slot: Slot, pubkey: &Pubkey, account_info: T) {
+        let map = self.get_bin(pubkey);
+        map.replace_if_at(pubkey, (new_slot, account_info), old_slot);
     }
 
     /// Removes the pubkey from the index, pushing its version into `reclaims`

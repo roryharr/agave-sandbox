@@ -41,7 +41,7 @@ pub struct StartupHints {
 impl StartupHints {
     pub fn new_from_bank(bank: &Bank) -> Self {
         Self::from_hints(vec![StartupHint::NumAccounts(
-            bank.rc.accounts.accounts_db.accounts_index.num_accounts() as u64,
+            bank.rc.accounts.accounts_db.num_accounts_hint() as u64,
         )])
     }
 

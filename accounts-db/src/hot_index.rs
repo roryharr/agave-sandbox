@@ -5,7 +5,7 @@
 //! is requested for gives an exact cut at that root, even though the snapshot is handled later.
 
 use {
-    crate::account_info::AccountInfo,
+    crate::{account_info::AccountInfo, is_zero_lamport::IsZeroLamport},
     dashmap::DashMap,
     solana_clock::Slot,
     solana_pubkey::Pubkey,
@@ -26,11 +26,32 @@ pub(crate) enum HotLocation {
     Tombstone,
 }
 
+/// The newest alive version in storage older than an entry's own version
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Below {
+    /// Not known to the entry's layer: look in older layers, then the main index
+    Unknown,
+    /// There is none
+    Nothing,
+    Stored { storage_slot: Slot, info: AccountInfo },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HotEntry {
     /// The slot this version was written in
     pub(crate) slot: Slot,
     pub(crate) location: HotLocation,
+    pub(crate) below: Below,
+}
+
+impl HotEntry {
+    /// Returns the newest alive version in storage, this one or an older one
+    fn newest_stored(&self) -> Below {
+        match self.location {
+            HotLocation::Stored { storage_slot, info } => Below::Stored { storage_slot, info },
+            HotLocation::Cached | HotLocation::Tombstone => self.below,
+        }
+    }
 }
 
 pub(crate) type HotEntries = DashMap<Pubkey, HotEntry, ahash::RandomState>;
@@ -47,9 +68,17 @@ struct Layers {
 impl Layers {
     /// Returns the layers, newest first
     fn newest_first(&self) -> impl Iterator<Item = &Arc<HotEntries>> {
-        self.active
-            .iter()
-            .chain(self.sealed.iter().rev().map(|(_, entries)| entries))
+        self.newest_first_with_seals().map(|(_, entries)| entries)
+    }
+
+    /// Returns the layers with the root each was sealed at (None for the active one), newest first
+    fn newest_first_with_seals(&self) -> impl Iterator<Item = (Option<Slot>, &Arc<HotEntries>)> {
+        self.active.iter().map(|entries| (None, entries)).chain(
+            self.sealed
+                .iter()
+                .rev()
+                .map(|(sealed_at, entries)| (Some(*sealed_at), entries)),
+        )
     }
 
     fn num_sealed_at_or_before(&self, slot: Slot) -> usize {
@@ -88,62 +117,149 @@ impl HotIndex {
             } else {
                 HotLocation::Cached
             };
-            active.insert(pubkey, HotEntry { slot, location });
+            let mut entry = HotEntry {
+                slot,
+                location,
+                below: Below::Unknown,
+            };
+            if let Some(mut existing) = active.get_mut(&pubkey) {
+                entry.below = existing.newest_stored();
+                *existing = entry;
+            } else {
+                active.insert(pubkey, entry);
+            }
         }
     }
 
-    /// Calls `f` with the newest entry for `pubkey`, if any layer has one, while its layer's
-    /// entry is locked
+    /// Calls `f` with the slot of `pubkey`'s newest version and its newest alive version in
+    /// storage, if any layer has the account, while the newest version's entry is locked
     pub(crate) fn get_and_then<R>(
         &self,
         pubkey: &Pubkey,
-        f: impl FnOnce(&HotEntry) -> R,
+        f: impl FnOnce(Slot, Below) -> R,
     ) -> Option<R> {
+        let layers = self.layers.read().unwrap();
+        let mut newest_first = layers.newest_first();
+        let entry = newest_first.find_map(|layer| layer.get(pubkey))?;
+        let stored = match entry.newest_stored() {
+            Below::Unknown => newest_first
+                .filter_map(|layer| layer.get(pubkey).map(|entry| entry.newest_stored()))
+                .find(|below| *below != Below::Unknown)
+                .unwrap_or(Below::Unknown),
+            stored => stored,
+        };
+        Some(f(entry.slot, stored))
+    }
+
+    /// Returns every account in the hot index
+    pub(crate) fn pubkeys(&self) -> ahash::HashSet<Pubkey> {
         let layers = self.layers.read().unwrap();
         layers
             .newest_first()
-            .find_map(|layer| layer.get(pubkey))
-            .map(|entry| f(&entry))
+            .flat_map(|layer| layer.iter().map(|item| *item.key()))
+            .collect()
     }
 
-    /// Calls `f` with every layer, newest first, while no other caller changes existing entries
-    fn with_layers<R>(&self, f: impl FnOnce(&[Arc<HotEntries>]) -> R) -> R {
+    /// Calls `f` with every layer and the root it was sealed at (None for the active one), newest
+    /// first, while no other caller changes existing entries
+    fn with_layers<R>(&self, f: impl FnOnce(&[(Option<Slot>, Arc<HotEntries>)]) -> R) -> R {
         let _maintenance = self.maintenance.lock().unwrap();
         let layers: Vec<_> = self
             .layers
             .read()
             .unwrap()
-            .newest_first()
-            .cloned()
+            .newest_first_with_seals()
+            .map(|(sealed_at, entries)| (sealed_at, Arc::clone(entries)))
             .collect();
         f(&layers)
     }
 
-    /// Records that the cached versions at `slot` of `accounts` were flushed to storage
+    /// Returns the index, in `layers` (newest first), of the layer holding root `slot`
+    fn layer_of(layers: &[(Option<Slot>, Arc<HotEntries>)], slot: Slot) -> Option<usize> {
+        layers
+            .iter()
+            .rposition(|(sealed_at, _)| sealed_at.is_none_or(|sealed_at| slot <= sealed_at))
+    }
+
+    /// Returns the newest alive version in storage of `pubkey` in `layers` (newest first)
+    fn newest_stored(layers: &[(Option<Slot>, Arc<HotEntries>)], pubkey: &Pubkey) -> Below {
+        layers
+            .iter()
+            .filter_map(|(_, layer)| layer.get(pubkey).map(|entry| entry.newest_stored()))
+            .find(|below| *below != Below::Unknown)
+            .unwrap_or(Below::Unknown)
+    }
+
+    /// Returns the version that flushing `pubkey` at root `slot` supersedes: the newest alive one
+    /// in storage. Unknown if the hot index doesn't know it: look in the main index.
+    fn superseded_in(
+        layers: &[(Option<Slot>, Arc<HotEntries>)],
+        slot: Slot,
+        pubkey: &Pubkey,
+    ) -> Below {
+        let Some(index) = Self::layer_of(layers, slot) else {
+            return Below::Unknown;
+        };
+        let below = match layers[index].1.get(pubkey) {
+            Some(entry) if entry.slot >= slot => entry.below,
+            // Not tracked when rooted
+            _ => return Below::Unknown,
+        };
+        match below {
+            Below::Unknown => Self::newest_stored(&layers[index + 1..], pubkey),
+            below => below,
+        }
+    }
+
+    /// Returns the version that flushing `pubkey` at root `slot` will supersede
+    pub(crate) fn superseded(&self, slot: Slot, pubkey: &Pubkey) -> Below {
+        self.with_layers(|layers| Self::superseded_in(layers, slot, pubkey))
+    }
+
+    /// Records that the cached versions at `slot` of `accounts` were flushed to storage at
+    /// `info`, and returns the version each supersedes, as `superseded` does
     pub(crate) fn flushed<'a>(
         &self,
         slot: Slot,
         accounts: impl IntoIterator<Item = (&'a Pubkey, AccountInfo)>,
-    ) {
+    ) -> Vec<Below> {
         self.with_layers(|layers| {
-            if layers.is_empty() {
-                return;
-            }
-            for (pubkey, info) in accounts {
-                for layer in layers {
-                    if let Some(mut entry) = layer.get_mut(pubkey)
-                        && entry.slot == slot
-                    {
+            let index = Self::layer_of(layers, slot);
+            accounts
+                .into_iter()
+                .map(|(pubkey, info)| {
+                    let superseded = Self::superseded_in(layers, slot, pubkey);
+                    let Some(index) = index else {
+                        return superseded;
+                    };
+                    let Some(mut entry) = layers[index].1.get_mut(pubkey) else {
+                        return superseded;
+                    };
+                    let stored = if info.is_zero_lamport() {
+                        Below::Nothing
+                    } else {
+                        Below::Stored {
+                            storage_slot: slot,
+                            info,
+                        }
+                    };
+                    if entry.slot == slot {
                         if entry.location == HotLocation::Cached {
                             entry.location = HotLocation::Stored {
                                 storage_slot: slot,
                                 info,
                             };
                         }
-                        break;
+                        // This version is now the newest in storage, or, if a tombstone, leaves
+                        // nothing alive there
+                        entry.below = Below::Nothing;
+                    } else if entry.slot > slot {
+                        // A newer root replaced this version in its layer
+                        entry.below = stored;
                     }
-                }
-            }
+                    superseded
+                })
+                .collect()
         })
     }
 
@@ -159,12 +275,23 @@ impl HotIndex {
                 return;
             }
             for (old_slot, pubkey, info) in accounts {
-                for layer in layers {
-                    if let Some(mut entry) = layer.get_mut(pubkey)
-                        && let HotLocation::Stored { storage_slot, .. } = entry.location
+                for (_, layer) in layers {
+                    let Some(mut entry) = layer.get_mut(pubkey) else {
+                        continue;
+                    };
+                    if let HotLocation::Stored { storage_slot, .. } = entry.location
                         && storage_slot == old_slot
                     {
                         entry.location = HotLocation::Stored {
+                            storage_slot: target_slot,
+                            info,
+                        };
+                        break;
+                    }
+                    if let Below::Stored { storage_slot, .. } = entry.below
+                        && storage_slot == old_slot
+                    {
+                        entry.below = Below::Stored {
                             storage_slot: target_slot,
                             info,
                         };
@@ -175,8 +302,16 @@ impl HotIndex {
         })
     }
 
-    /// Starts tracking changes since the full snapshot at `full_snapshot_slot`, from `entries`:
-    /// the changes since it already in storage, as at startup from snapshots
+    /// Returns a hot index tracking changes since the full snapshot at `full_snapshot_slot`
+    pub(crate) fn new_tracking(full_snapshot_slot: Slot) -> Self {
+        let hot = Self::default();
+        hot.enable(full_snapshot_slot, []);
+        hot
+    }
+
+    /// Tracks changes since the full snapshot at `full_snapshot_slot` from now on, starting from
+    /// `entries`: the changes since it already in storage, as at startup from snapshots. Drops
+    /// whatever was tracked before.
     pub(crate) fn enable(
         &self,
         full_snapshot_slot: Slot,
@@ -184,10 +319,7 @@ impl HotIndex {
     ) {
         let mut maintenance = self.maintenance.lock().unwrap();
         let mut layers = self.layers.write().unwrap();
-        assert!(
-            layers.active.is_none() && layers.sealed.is_empty(),
-            "hot index is already tracking"
-        );
+        layers.sealed.clear();
         layers.active = Some(Arc::new(entries.into_iter().collect()));
         *maintenance = Some(full_snapshot_slot);
     }
@@ -225,7 +357,15 @@ impl HotIndex {
             // newer layer, which is still listed until the merge is done, so they are unaffected.
             for (_, layer) in &to_merge[1..] {
                 for item in layer.iter() {
-                    base.insert(*item.key(), *item.value());
+                    let mut entry = *item.value();
+                    if let Some(mut existing) = base.get_mut(item.key()) {
+                        if entry.below == Below::Unknown {
+                            entry.below = existing.newest_stored();
+                        }
+                        *existing = entry;
+                    } else {
+                        base.insert(*item.key(), entry);
+                    }
                 }
             }
             let mut layers = self.layers.write().unwrap();
@@ -237,12 +377,27 @@ impl HotIndex {
         (sealed_at == slot).then(|| f(full_snapshot_slot, &base))
     }
 
-    /// Drops the layers sealed at or before `slot`, which a full snapshot at `slot` now holds
-    pub(crate) fn remove_sealed(&self, slot: Slot) {
+    /// Merges the layers sealed at or before `slot`, which a full snapshot at `slot` now holds,
+    /// into the main index with `f`, called with each account and its newest version in storage,
+    /// then drops them. Every root up to `slot` must be flushed.
+    pub(crate) fn remove_sealed(&self, slot: Slot, mut f: impl FnMut(&Pubkey, Below)) {
+        // Merging the layers holds the maintenance lock, so they don't change until dropped
+        self.merge_sealed(slot, |_, _| ());
         let mut maintenance = self.maintenance.lock().unwrap();
-        let mut layers = self.layers.write().unwrap();
-        let num_sealed = layers.num_sealed_at_or_before(slot);
-        layers.sealed.drain(..num_sealed);
+        let base = {
+            let layers = self.layers.read().unwrap();
+            let num_sealed = layers.num_sealed_at_or_before(slot);
+            assert!(num_sealed <= 1, "sealed layers up to {slot} were not merged");
+            layers.sealed.first().filter(|_| num_sealed == 1).map(|(_, base)| Arc::clone(base))
+        };
+        if let Some(base) = base {
+            // Lookups still find these in the hot index until dropped below
+            for item in base.iter() {
+                f(item.key(), item.value().newest_stored());
+            }
+            let mut layers = self.layers.write().unwrap();
+            layers.sealed.remove(0);
+        }
         *maintenance = Some(slot);
     }
 
@@ -309,7 +464,8 @@ mod tests {
             hot.get(&pubkey),
             [HotEntry {
                 slot: 2,
-                location: HotLocation::Tombstone
+                location: HotLocation::Tombstone,
+                below: Below::Unknown,
             }]
         );
     }
@@ -335,11 +491,13 @@ mod tests {
             [
                 HotEntry {
                     slot: 1,
-                    location: stored_1
+                    location: stored_1,
+                    below: Below::Nothing,
                 },
                 HotEntry {
                     slot: 2,
-                    location: HotLocation::Cached
+                    location: HotLocation::Cached,
+                    below: Below::Unknown,
                 },
             ]
         );
@@ -356,17 +514,67 @@ mod tests {
                     location: HotLocation::Stored {
                         storage_slot: 0,
                         info: info(40)
-                    }
+                    },
+                    below: Below::Nothing,
                 },
                 HotEntry {
                     slot: 2,
                     location: HotLocation::Stored {
                         storage_slot: 2,
                         info: info(30)
-                    }
+                    },
+                    below: Below::Nothing,
                 },
             ]
         );
+    }
+
+    #[test]
+    fn test_superseded() {
+        let hot = HotIndex::default();
+        hot.seal(0);
+        let pubkey = Pubkey::new_unique();
+        let stored = |storage_slot, offset| Below::Stored {
+            storage_slot,
+            info: info(offset),
+        };
+
+        // Not known: the main index has it
+        hot.insert_root(1, [(pubkey, false)]);
+        assert_eq!(hot.flushed(1, [(&pubkey, info(10))]), [Below::Unknown]);
+
+        // Replaced in its layer before being flushed
+        hot.insert_root(2, [(pubkey, false)]);
+        hot.insert_root(3, [(pubkey, false)]);
+        assert_eq!(hot.superseded(2, &pubkey), stored(1, 10));
+        assert_eq!(hot.flushed(2, [(&pubkey, info(20))]), [stored(1, 10)]);
+        assert_eq!(hot.superseded(3, &pubkey), stored(2, 20));
+
+        // In an older layer
+        hot.seal(3);
+        hot.insert_root(4, [(pubkey, false)]);
+        assert_eq!(hot.flushed(3, [(&pubkey, info(30))]), [stored(2, 20)]);
+        assert_eq!(hot.superseded(4, &pubkey), stored(3, 30));
+
+        // Shrink moves it
+        hot.shrunk(0, [(3, &pubkey, info(31))]);
+        assert_eq!(hot.superseded(4, &pubkey), stored(0, 31));
+
+        // A flushed tombstone leaves nothing
+        hot.insert_root(5, [(pubkey, true)]);
+        hot.insert_root(6, [(pubkey, false)]);
+        let zero = AccountInfo::new(StorageLocation::AccountsFile(0, 50), true);
+        hot.flushed(4, [(&pubkey, info(40))]);
+        assert_eq!(hot.flushed(5, [(&pubkey, zero)]), [stored(4, 40)]);
+        assert_eq!(hot.superseded(6, &pubkey), Below::Nothing);
+
+        // Merging keeps what the newer layer didn't know
+        hot.seal(6);
+        hot.insert_root(7, [(pubkey, false)]);
+        hot.seal(7);
+        hot.flushed(6, [(&pubkey, info(60))]);
+        merge_sealed(&hot, 7);
+        assert_eq!(hot.superseded(7, &pubkey), stored(6, 60));
     }
 
     #[test]
@@ -391,17 +599,24 @@ mod tests {
             [
                 HotEntry {
                     slot: 2,
-                    location: HotLocation::Tombstone
+                    location: HotLocation::Tombstone,
+                    below: Below::Unknown,
                 },
                 HotEntry {
                     slot: 3,
-                    location: HotLocation::Cached
+                    location: HotLocation::Cached,
+                    below: Below::Unknown,
                 },
             ]
         );
 
-        // The full at 2 drops them
-        hot.remove_sealed(2);
+        // The full at 2 merges them into the main index and drops them
+        let mut merged = Vec::new();
+        hot.remove_sealed(2, |pubkey, stored| merged.push((*pubkey, stored)));
+        merged.sort_by_key(|(pubkey, _)| *pubkey);
+        let mut expected = vec![(pubkey, Below::Unknown), (other, Below::Unknown)];
+        expected.sort_by_key(|(pubkey, _)| *pubkey);
+        assert_eq!(merged, expected);
         assert_eq!(hot.size(), (1, 2));
         assert_eq!(hot.get(&other), []);
 
@@ -415,7 +630,8 @@ mod tests {
                 pubkey,
                 HotEntry {
                     slot: 3,
-                    location: HotLocation::Cached
+                    location: HotLocation::Cached,
+                    below: Below::Unknown,
                 }
             )]
         );
@@ -430,6 +646,7 @@ mod tests {
         let entry = HotEntry {
             slot: 5,
             location: HotLocation::Tombstone,
+            below: Below::Unknown,
         };
         hot.enable(4, [(pubkey, entry)]);
         hot.seal(6);

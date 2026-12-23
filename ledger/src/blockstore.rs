@@ -27,7 +27,6 @@ use {
             merkle_tree::{MerkleTree, get_proof_size},
         },
         slot_stats::{ShredSource, SlotsStats},
-        transaction_address_lookup_table_scanner::scan_transaction,
     },
     agave_shred_wire_format::constants::{DATA_SHREDS_PER_FEC_BLOCK, SIZE_OF_MERKLE_PROOF_ENTRY},
     agave_snapshots::unpack_genesis_archive,
@@ -37,16 +36,12 @@ use {
     },
     bytes::Bytes,
     crossbeam_channel::{Receiver, Sender, TrySendError},
-    dashmap::DashSet,
     itertools::Itertools,
     log::*,
     lru::LruCache,
     parking_lot::{FairMutex, FairMutexGuard},
     rand::Rng,
-    rayon::iter::{IntoParallelIterator, ParallelIterator},
     rocksdb::LiveFile,
-    solana_account::ReadableAccount,
-    solana_address_lookup_table_interface::state::AddressLookupTable,
     solana_clock::{Slot, UnixTimestamp},
     solana_entry::{
         block_component::{
@@ -66,9 +61,8 @@ use {
     solana_sha256_hasher::hashv,
     solana_signature::Signature,
     solana_signer::Signer,
-    solana_svm_transaction::svm_message::SVMMessage,
     solana_time_utils::timestamp,
-    solana_transaction::{TransactionVerificationMode, versioned::VersionedTransaction},
+    solana_transaction::versioned::VersionedTransaction,
     solana_transaction_status::{
         ConfirmedTransactionStatusWithSignature, ConfirmedTransactionWithStatusMeta, EntrySummary,
         RewardsAndNumPartitions, TransactionStatusMeta, TransactionWithStatusMeta,
@@ -5803,76 +5797,6 @@ impl Blockstore {
             self.get_slot_component_views_in_block(slot, &completed_ranges, Some(&slot_meta))?;
         debug_assert_eq!(completed_ranges.len(), components.len());
         Ok((components, completed_ranges, slot_meta.is_full()))
-    }
-
-    /// Gets accounts used in transactions in the slot range [starting_slot, ending_slot].
-    /// Additionally returns a bool indicating if the set may be incomplete.
-    /// Used by ledger-tool to create a minimized snapshot
-    pub fn get_accounts_used_in_range(
-        &self,
-        bank: &Bank,
-        starting_slot: Slot,
-        ending_slot: Slot,
-    ) -> (DashSet<Pubkey>, bool) {
-        let result = DashSet::new();
-        let lookup_tables = DashSet::new();
-        let possible_cpi_alt_extend = AtomicBool::new(false);
-
-        fn add_to_set<'a>(set: &DashSet<Pubkey>, iter: impl IntoIterator<Item = &'a Pubkey>) {
-            iter.into_iter().for_each(|key| {
-                set.insert(*key);
-            });
-        }
-
-        (starting_slot..=ending_slot)
-            .into_par_iter()
-            .for_each(|slot| {
-                if let Ok((entries, _, _)) =
-                    self.get_slot_entry_views_with_shred_info(slot, 0, false)
-                {
-                    entries.into_par_iter().for_each(|entry| {
-                        entry.transactions.into_iter().for_each(|tx| {
-                            add_to_set(
-                                &lookup_tables,
-                                tx.address_table_lookup_iter()
-                                    .map(|lookup| lookup.account_key),
-                            );
-
-                            // Attempt to verify transaction and load addresses from the current bank,
-                            // or manually scan the transaction for addresses if the transaction.
-                            if let Ok(tx) = bank.verify_transaction(
-                                tx.clone(),
-                                TransactionVerificationMode::FullVerification,
-                            ) {
-                                add_to_set(&result, tx.account_keys().iter());
-                            } else {
-                                add_to_set(&result, tx.static_account_keys());
-
-                                let tx = tx.sanitize().expect("transaction failed to sanitize");
-
-                                let alt_scan_extensions = scan_transaction(&tx);
-                                add_to_set(&result, &alt_scan_extensions.accounts);
-                                if alt_scan_extensions.possibly_incomplete {
-                                    possible_cpi_alt_extend.store(true, Ordering::Relaxed);
-                                }
-                            }
-                        });
-                    });
-                }
-            });
-
-        // For each unique lookup table add all accounts to the minimized set.
-        lookup_tables.into_par_iter().for_each(|lookup_table_key| {
-            bank.get_account(&lookup_table_key)
-                .map(|lookup_table_account| {
-                    add_to_set(&result, &[lookup_table_key]);
-                    AddressLookupTable::deserialize(lookup_table_account.data()).map(|t| {
-                        add_to_set(&result, &t.addresses[..]);
-                    })
-                });
-        });
-
-        (result, possible_cpi_alt_extend.into_inner())
     }
 
     fn get_completed_ranges(

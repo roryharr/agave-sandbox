@@ -2298,7 +2298,7 @@ mod tests {
         let startup_hints = snapshot_utils::read_startup_hints(&bank_snapshot_dir)
             .unwrap()
             .unwrap();
-        let num_accounts = bank.rc.accounts.accounts_db.accounts_index.num_accounts() as u64;
+        let num_accounts = bank.rc.accounts.accounts_db.num_accounts_hint() as u64;
         assert_ne!(num_accounts, 0);
         assert_eq!(startup_hints.num_accounts(), Some(num_accounts));
 

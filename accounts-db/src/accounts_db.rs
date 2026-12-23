@@ -57,7 +57,7 @@ use {
         append_vec::{self, AppendVec},
         bank_id::BankId,
         contains::Contains,
-        hot_index::{HotEntry, HotIndex, HotLocation},
+        hot_index::{Below, HotEntry, HotIndex, HotLocation},
         incremental_accounts::{IncrementalAccounts, IncrementalSlot},
         is_zero_lamport::IsZeroLamport,
         partitioned_rewards::PartitionedEpochRewardsConfig,
@@ -542,12 +542,12 @@ pub enum PopulateReadCache {
 }
 
 /// The result of looking an account up in the hot index
-enum HotIndexLoad {
-    /// The account's version visible from the ancestors, at the slot of its storage
-    Found(Slot, LoadedAccountAccessor),
-    /// The account is closed, or its newest version isn't visible from the ancestors
+enum HotLookup<R> {
+    /// The account's newest version is stored and visible
+    Found(R),
+    /// The account is closed, or its newest version isn't visible
     NotFound,
-    /// The hot index doesn't hold the account's version
+    /// The hot index doesn't hold the account's newest stored version: look in the main index
     NotHot,
 }
 
@@ -752,6 +752,9 @@ pub struct AccountsDb {
 
     /// The newest version of every account changed since the latest full snapshot
     hot_index: HotIndex,
+    /// The versions displaced by newer ones while generating the index at startup, kept until
+    /// the hot index is enabled, which resets the main index to the state at the full snapshot
+    startup_displaced: Mutex<Vec<(Slot, Pubkey, AccountInfo)>>,
 
     /// The full snapshot slot we last swept for zero-lamport-single-ref shrink
     /// eligibility.
@@ -882,7 +885,10 @@ impl AccountsDb {
             accounts_file_provider: accounts_db_config.accounts_file_provider,
             use_direct_io: accounts_db_config.use_direct_io,
             latest_full_snapshot_slot: SeqLock::new(None),
-            hot_index: HotIndex::default(),
+            // Tracks from genesis, as if from a full snapshot at slot 0, unless started from a
+            // snapshot, which enables it at its full snapshot slot instead
+            hot_index: HotIndex::new_tracking(0),
+            startup_displaced: Mutex::default(),
             last_swept_full_snapshot_slot: AtomicU64::new(0),
             best_ancient_slots_to_shrink: RwLock::default(),
             max_root: AtomicU64::new(0),
@@ -985,33 +991,6 @@ impl AccountsDb {
             ),
             ("num_shrink_candidates", num_shrink_candidates, i64),
         );
-    }
-
-    #[must_use]
-    pub fn purge_keys_exact<C>(
-        &self,
-        pubkey_to_slot_set: impl IntoIterator<Item = (Pubkey, C)>,
-    ) -> ReclaimsSlotList<AccountInfo>
-    where
-        C: for<'a> Contains<'a, Slot>,
-    {
-        let mut reclaims = ReclaimsSlotList::new();
-
-        let mut purge_exact_count = 0;
-        let (_, purge_exact_us) =
-            measure_us!(for (pubkey, slots_set) in pubkey_to_slot_set.into_iter() {
-                purge_exact_count += 1;
-                self.accounts_index
-                    .purge_exact(&pubkey, slots_set, &mut reclaims);
-            });
-
-        self.stats
-            .purge_exact_count
-            .fetch_add(purge_exact_count, Ordering::Relaxed);
-        self.stats
-            .purge_exact_us
-            .fetch_add(purge_exact_us, Ordering::Relaxed);
-        reclaims
     }
 
     /// get the oldest slot that is within one epoch of the highest known root.
@@ -1144,6 +1123,27 @@ impl AccountsDb {
         pubkey_slot_lists.par_iter().for_each(|entry| {
             let mut storage_slots = entry.value().clone();
             storage_slots.sort_unstable();
+            let hot_slot = match self.hot_index_get_and_then(entry.key(), None, |slot, _| slot) {
+                HotLookup::Found(slot) => Some(Some(slot)),
+                HotLookup::NotFound => Some(None),
+                HotLookup::NotHot => None,
+            };
+            if let Some(hot_slot) = hot_slot {
+                // Slots newer than `max_slot_inclusive` were excluded from the storage scan
+                let index_slots: Vec<_> = hot_slot
+                    .filter(|slot| *slot <= max_slot_inclusive)
+                    .into_iter()
+                    .collect();
+                if index_slots != storage_slots {
+                    failed.store(true, Ordering::Relaxed);
+                    error!(
+                        "verify_index: {} hot index does not match storages: hot index: \
+                         {index_slots:?}, storages: {storage_slots:?}",
+                        entry.key(),
+                    );
+                }
+                return;
+            }
             self.accounts_index
                 .get_and_then(entry.key(), |index_entry| {
                     let Some(index_entry) = index_entry else {
@@ -1308,8 +1308,23 @@ impl AccountsDb {
     ) {
         let mut index_scan_returned_some_count = 0;
         let mut index_scan_returned_none_count = 0;
+        // Accounts whose newest version the hot index holds are checked there, the rest in the
+        // main index
+        let mut not_hot = Vec::new();
+        for account in accounts {
+            let pubkey = account.pubkey();
+            match self.hot_index_get_and_then(pubkey, None, |slot, _info| slot) {
+                HotLookup::Found(slot) => {
+                    // All obsolete and tombstones have been filtered. Account MUST be alive in
+                    // this slot
+                    assert_eq!(slot, slot_to_shrink, "{pubkey}");
+                    index_scan_returned_some_count += 1;
+                }
+                HotLookup::NotFound | HotLookup::NotHot => not_hot.push(pubkey),
+            }
+        }
         self.accounts_index.scan(
-            accounts.iter().map(|account| account.pubkey()),
+            not_hot.into_iter(),
             |_pubkey, item| {
                 if let Some(item) = item {
                     index_scan_returned_some_count += 1;
@@ -2168,14 +2183,14 @@ impl AccountsDb {
         }
 
         let (slot, mut account_accessor) = match self.load_from_hot_index(pubkey, ancestors) {
-            HotIndexLoad::Found(slot, account_accessor) => {
+            HotLookup::Found((slot, account_accessor)) => {
                 self.load_account_stats
                     .num_loaded_from_hot_index
                     .fetch_add(1, Ordering::Relaxed);
                 (slot, account_accessor)
             }
-            HotIndexLoad::NotFound => return AccountLoadResult::NotFound,
-            HotIndexLoad::NotHot => {
+            HotLookup::NotFound => return AccountLoadResult::NotFound,
+            HotLookup::NotHot => {
                 // Get the storage under the index entry's lock: storages are removed only after
                 // the index stops referring to them, so it is present
                 let Some(found) =
@@ -2203,9 +2218,9 @@ impl AccountsDb {
         // Skip zero lamport accounts; a cached one would still be returned after clean removes it
         if populate_read_cache == PopulateReadCache::True && !account.is_zero_lamport() {
             // Store only while `slot` is the newest version in the index, under the entry's lock;
-            // the read cache removals in `store_accounts_for_flush`, `store_accounts_for_squash`
-            // and `purge_slots_for_snapshot_minimizer` rely on this.
-            self.accounts_index.if_newest_and_then(pubkey, slot, || {
+            // the read cache removals in `store_accounts_for_flush` and `store_accounts_for_squash`
+            // rely on this.
+            self.if_newest_and_then(pubkey, slot, || {
                 self.read_only_accounts_cache
                     .store(*pubkey, slot, account.clone())
             });
@@ -2214,34 +2229,119 @@ impl AccountsDb {
     }
 
     /// Looks `pubkey` up in the hot index: the newest version of every account changed since the
-    /// latest full snapshot. Its entries are roots, so one not visible from `ancestors` is newer
-    /// than the bank loading it, as a main index entry would be.
-    fn load_from_hot_index(&self, pubkey: &Pubkey, ancestors: &Ancestors) -> HotIndexLoad {
-        let max_root = ancestors.min_slot();
-        loop {
-            let load = self.hot_index.get_and_then(pubkey, |entry| {
-                let is_visible =
-                    AccountInfoAccountsIndex::is_visible(entry.slot, Some(ancestors), max_root);
-                match entry.location {
-                    HotLocation::Tombstone => Some(HotIndexLoad::NotFound),
-                    _ if !is_visible => Some(HotIndexLoad::NotFound),
-                    // The write cache missed it, so leave it to the main index
-                    HotLocation::Cached => Some(HotIndexLoad::NotHot),
-                    // The entry is locked, so shrink can't move it out of its storage. A newer
-                    // version flushed while this lookup passed its layer may have removed the
-                    // storage, though, so look again.
-                    HotLocation::Stored { storage_slot, info } => self
-                        .storage
-                        .try_get_account_accessor(storage_slot, info)
-                        .map(|accessor| HotIndexLoad::Found(storage_slot, accessor)),
+    /// latest full snapshot. Calls `f` with the storage slot and location of its newest version
+    /// in storage, while the newest version's entry is locked, if that is visible from
+    /// `ancestors` (or `ancestors` is None).
+    ///
+    /// Hot entries are roots, so one not visible from `ancestors` is newer than the bank looking,
+    /// as a main index entry would be.
+    fn hot_index_get_and_then<R>(
+        &self,
+        pubkey: &Pubkey,
+        ancestors: Option<&Ancestors>,
+        f: impl FnOnce(Slot, AccountInfo) -> R,
+    ) -> HotLookup<R> {
+        let max_root = ancestors.and_then(Ancestors::min_slot);
+        self.hot_index
+            .get_and_then(pubkey, |slot, stored| {
+                if !AccountInfoAccountsIndex::is_visible(slot, ancestors, max_root) {
+                    return HotLookup::NotFound;
                 }
+                match stored {
+                    Below::Stored { storage_slot, info } => HotLookup::Found(f(storage_slot, info)),
+                    Below::Nothing => HotLookup::NotFound,
+                    Below::Unknown => HotLookup::NotHot,
+                }
+            })
+            .unwrap_or(HotLookup::NotHot)
+    }
+
+    /// Loads `pubkey`'s newest version visible from `ancestors` through the hot index
+    fn load_from_hot_index(
+        &self,
+        pubkey: &Pubkey,
+        ancestors: &Ancestors,
+    ) -> HotLookup<(Slot, LoadedAccountAccessor)> {
+        // The entry is locked, so shrink can't move it out of its storage. A newer version
+        // flushed while this lookup passed its layer may have removed the storage, though, so
+        // look again, once, then leave it to the main index.
+        for _ in 0..2 {
+            let load = self.hot_index_get_and_then(pubkey, Some(ancestors), |slot, info| {
+                self.storage
+                    .try_get_account_accessor(slot, info)
+                    .map(|accessor| (slot, accessor))
             });
             match load {
-                None => return HotIndexLoad::NotHot,
-                Some(Some(load)) => return load,
-                Some(None) => continue,
+                HotLookup::Found(Some(found)) => return HotLookup::Found(found),
+                HotLookup::Found(None) => continue,
+                HotLookup::NotFound => return HotLookup::NotFound,
+                HotLookup::NotHot => return HotLookup::NotHot,
             }
         }
+        HotLookup::NotHot
+    }
+
+    /// Calls `f` if the version in the storage at `slot` is `pubkey`'s newest stored version,
+    /// while that is locked
+    fn if_newest_and_then<R>(
+        &self,
+        pubkey: &Pubkey,
+        slot: Slot,
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let mut f = Some(f);
+        let lookup = self.hot_index_get_and_then(pubkey, None, |storage_slot, _info| {
+            (storage_slot == slot).then(|| f.take().unwrap()())
+        });
+        match lookup {
+            HotLookup::Found(result) => result,
+            HotLookup::NotFound => None,
+            HotLookup::NotHot => self
+                .accounts_index
+                .if_newest_and_then(pubkey, slot, f.take().unwrap()),
+        }
+    }
+
+    /// Calls `f` with `pubkey`'s newest version in storage visible from `ancestors`, from the hot
+    /// index or else the main index. Not safe to call concurrently with flush or shrink.
+    fn get_stored_with_and_then<R>(
+        &self,
+        pubkey: &Pubkey,
+        ancestors: &Ancestors,
+        f: impl FnOnce(&mut LoadedAccountAccessor, AccountInfo) -> R,
+    ) -> Option<R> {
+        let mut f = Some(f);
+        let lookup = self.hot_index_get_and_then(pubkey, Some(ancestors), |slot, info| {
+            let mut accessor = self
+                .storage
+                .try_get_account_accessor(slot, info)
+                .expect("the storage of the hot index's newest stored version is present");
+            f.take().unwrap()(&mut accessor, info)
+        });
+        match lookup {
+            HotLookup::Found(result) => Some(result),
+            HotLookup::NotFound => None,
+            HotLookup::NotHot => {
+                self.accounts_index
+                    .get_with_and_then(pubkey, ancestors, false, |slot_list_item| {
+                        let mut accessor = self.storage.get_account_accessor(slot_list_item);
+                        f.take().unwrap()(&mut accessor, slot_list_item.info())
+                    })
+            }
+        }
+    }
+
+    /// Returns the accounts only the hot index has
+    fn hot_index_only_pubkeys(&self) -> Vec<Pubkey> {
+        self.hot_index
+            .pubkeys()
+            .into_iter()
+            .filter(|pubkey| {
+                !self
+                    .accounts_index
+                    .get_and_then(pubkey, |entry| (false, entry.is_some()))
+            })
+            .collect()
     }
 
     #[cfg_attr(test, qualifiers(pub(crate)))]
@@ -2378,76 +2478,6 @@ impl AccountsDb {
         self.stats
             .dropped_stores
             .fetch_add(num_stored_slots_removed as u64, Ordering::Relaxed);
-    }
-
-    /// Purges every slot in `removed_slots` from storage and the accounts index. The minimizer
-    /// only purges slots that have storages, so none of them are in the cache.
-    #[cfg(feature = "dev-context-only-utils")]
-    pub fn purge_slots_for_snapshot_minimizer<'a>(
-        &self,
-        removed_slots: impl Iterator<Item = &'a Slot>,
-    ) {
-        let purge_stats = &PurgeStats::default();
-        for &remove_slot in removed_slots {
-            // Because AccountsBackgroundService synchronously flushes from the accounts cache
-            // and handles all Bank::drop() (the cleanup function that leads to this
-            // function call), then we don't need to worry above an overlapping cache flush
-            // with this function call. This means, if we get into this case, we can be
-            // confident that the entire state for this slot has been flushed to the storage
-            // already.
-            let mut scan_storages_elapsed = Measure::start("scan_storages_elapsed");
-            let mut stored_keys = ahash::HashSet::new();
-            let storage = self
-                .storage
-                .get_slot_storage_entry(remove_slot)
-                .expect("minimizer only purges slots with storages");
-            storage
-                .scan_accounts_without_data(|_offset, account| {
-                    stored_keys.insert((*account.pubkey(), remove_slot));
-                })
-                .expect("must scan accounts storage");
-            scan_storages_elapsed.stop();
-            purge_stats
-                .scan_storages_elapsed
-                .fetch_add(scan_storages_elapsed.as_us(), Ordering::Relaxed);
-
-            let mut purge_accounts_index_elapsed = Measure::start("purge_accounts_index_elapsed");
-            // Purge this slot from the accounts index
-            let reclaims = self.purge_keys_exact(stored_keys.iter().copied());
-            // The read cache is checked before the index, so drop the purged keys from it too
-            for (pubkey, _slot) in &stored_keys {
-                self.read_only_accounts_cache
-                    .remove_assume_not_present(pubkey);
-            }
-            purge_accounts_index_elapsed.stop();
-            purge_stats
-                .purge_accounts_index_elapsed
-                .fetch_add(purge_accounts_index_elapsed.as_us(), Ordering::Relaxed);
-
-            // `handle_reclaims()` should remove all the account index entries and
-            // storage entries
-            let mut handle_reclaims_elapsed = Measure::start("handle_reclaims_elapsed");
-            // There is no reason to mark accounts obsolete as the slot storage is being purged
-            if !reclaims.is_empty() {
-                let dead_slots =
-                    self.handle_reclaims(reclaims.iter(), purge_stats, MarkAccountsObsolete::No);
-                // Ensure the expected slot is marked dead
-                assert_eq!(dead_slots, iter::once(remove_slot).collect());
-            } else if storage.has_only_tombstones() {
-                // A tombstone-only storage has no index entries to reclaim, so purge it directly
-                self.purge_dead_slots_from_storage(iter::once(&remove_slot), purge_stats);
-            }
-            handle_reclaims_elapsed.stop();
-            purge_stats
-                .handle_reclaims_elapsed
-                .fetch_add(handle_reclaims_elapsed.as_us(), Ordering::Relaxed);
-            // After handling the reclaimed entries, this slot's
-            // storage entries should be purged from self.storage
-            assert!(
-                self.storage.get_slot_storage_entry(remove_slot).is_none(),
-                "slot {remove_slot} is not none"
-            );
-        }
     }
 
     fn purge_slots(&self, bank_ids: impl Iterator<Item = BankId> + Clone) {
@@ -2766,9 +2796,13 @@ impl AccountsDb {
                 // `true` keeps a disk-loaded entry in-mem for the index upsert below
                 if should_store
                     && account.is_zero_lamport()
-                    && !self
-                        .accounts_index
-                        .get_and_then(key, |entry| (true, entry.is_some()))
+                    && match self.hot_index.superseded(slot, key) {
+                        Below::Nothing => true,
+                        Below::Stored { .. } => false,
+                        Below::Unknown => !self
+                            .accounts_index
+                            .get_and_then(key, |entry| (true, entry.is_some())),
+                    }
                 {
                     // A zero-lamport account with no index entry has no older rooted version
                     // in storage to shadow, so it can just be skipped
@@ -2938,33 +2972,31 @@ impl AccountsDb {
         // A different parallel implementation that iterated over the bins *sequentially* and then
         // hashed the accounts *within* a bin in parallel took about 600 seconds.  That impl uses
         // less memory, as only a single index bin is loaded into mem at a time.
+        let stored_lt_hash = |pubkey: &Pubkey| {
+            self.get_stored_with_and_then(pubkey, ancestors, |accessor, info| {
+                (!info.is_zero_lamport()).then(|| {
+                    accessor.get_loaded_account(|loaded_account| {
+                        Self::lt_hash_account(&loaded_account, pubkey)
+                    })
+                })
+            })
+            .flatten()
+        };
+        let hot_index_only_pubkeys = self.hot_index_only_pubkeys();
         let mut lt_hash = self
             .accounts_index
             .account_maps
             .par_iter()
-            .fold(
-                LtHash::identity,
-                |mut accumulator_lt_hash, accounts_index_bin| {
-                    for pubkey in accounts_index_bin.keys() {
-                        let account_lt_hash = self
-                            .accounts_index
-                            .get_with_and_then(&pubkey, ancestors, false, |slot_list_item| {
-                                (!slot_list_item.info().is_zero_lamport()).then(|| {
-                                    self.storage
-                                        .get_account_accessor(slot_list_item)
-                                        .get_loaded_account(|loaded_account| {
-                                            Self::lt_hash_account(&loaded_account, &pubkey)
-                                        })
-                                })
-                            })
-                            .flatten();
-                        if let Some(account_lt_hash) = account_lt_hash {
-                            accumulator_lt_hash.mix_in(&account_lt_hash.0);
-                        }
+            .map(|bin| bin.keys())
+            .chain(rayon::iter::once(hot_index_only_pubkeys))
+            .fold(LtHash::identity, |mut accumulator_lt_hash, pubkeys| {
+                for pubkey in pubkeys {
+                    if let Some(account_lt_hash) = stored_lt_hash(&pubkey) {
+                        accumulator_lt_hash.mix_in(&account_lt_hash.0);
                     }
-                    accumulator_lt_hash
-                },
-            )
+                }
+                accumulator_lt_hash
+            })
             .reduce(LtHash::identity, |mut accum, elem| {
                 accum.mix_in(&elem);
                 accum
@@ -2974,15 +3006,9 @@ impl AccountsDb {
             let mut cache_lt_hash = LtHash::identity();
             for pubkey in self.accounts_cache.cached_pubkeys().iter() {
                 // mix out whatever older version the index walk produced (if any)
-                self.accounts_index
-                    .get_with_and_then(pubkey, ancestors, false, |slot_list_item| {
-                        self.storage
-                            .get_account_accessor(slot_list_item)
-                            .get_loaded_account(|loaded_account| {
-                                cache_lt_hash
-                                    .mix_out(&Self::lt_hash_account(&loaded_account, pubkey).0);
-                            });
-                    });
+                if let Some(account_lt_hash) = stored_lt_hash(pubkey) {
+                    cache_lt_hash.mix_out(&account_lt_hash.0);
+                }
                 // mix in the cache version
                 if let AccountLoadResult::Loaded { account, .. } = self.load(
                     ancestors,
@@ -3010,25 +3036,24 @@ impl AccountsDb {
     /// Only intended to be called at startup by ledger-tool or tests.
     pub fn calculate_capitalization_at_startup_from_index(&self, ancestors: &Ancestors) -> u64 {
         let stored_lamports = |pubkey: &Pubkey| {
-            self.accounts_index
-                .get_with_and_then(pubkey, ancestors, false, |slot_list_item| {
-                    (!slot_list_item.info().is_zero_lamport()).then(|| {
-                        self.storage
-                            .get_account_accessor(slot_list_item)
-                            .get_loaded_account(|loaded_account| loaded_account.lamports())
-                    })
+            self.get_stored_with_and_then(pubkey, ancestors, |accessor, info| {
+                (!info.is_zero_lamport()).then(|| {
+                    accessor.get_loaded_account(|loaded_account| loaded_account.lamports())
                 })
-                .flatten()
-                .unwrap_or(0)
+            })
+            .flatten()
+            .unwrap_or(0)
         };
 
+        let hot_index_only_pubkeys = self.hot_index_only_pubkeys();
         let storage_capitialization = self
             .accounts_index
             .account_maps
             .par_iter()
-            .map(|accounts_index_bin| {
-                accounts_index_bin
-                    .keys()
+            .map(|bin| bin.keys())
+            .chain(rayon::iter::once(hot_index_only_pubkeys))
+            .map(|pubkeys| {
+                pubkeys
                     .into_iter()
                     .map(|pubkey| stored_lamports(&pubkey))
                     .try_fold(0, u64::checked_add)
@@ -3123,23 +3148,31 @@ impl AccountsDb {
         let target_slot = accounts.target_slot();
         let mut reclaims = ReclaimsSlotList::with_capacity(infos.len() / 2);
 
-        for (i, info) in infos.iter().enumerate() {
+        // Only the hot index changes: the main index holds the state at the full snapshot
+        let superseded = self.hot_index.flushed(
+            target_slot,
+            (0..infos.len()).map(|i| (accounts.pubkey(i), infos[i])),
+        );
+        for ((i, info), superseded) in infos.iter().enumerate().zip(superseded) {
             let pubkey = accounts.pubkey(i);
+            // The version this one supersedes: the hot index's, or else the main index's
+            match superseded {
+                Below::Unknown => {
+                    let item = self.accounts_index.get_and_then(pubkey, |entry| {
+                        (false, entry.map(|entry| *entry.read_item()))
+                    });
+                    reclaims.extend(item);
+                }
+                Below::Nothing => {}
+                Below::Stored { storage_slot, info } => reclaims.push((storage_slot, info)),
+            }
             if info.is_zero_lamport() {
-                self.accounts_index.delete(pubkey, &mut reclaims);
                 // The account's own newest entry: a reclaim at the flushed slot,
                 // which handle_reclaims records as a tombstone in the flushed
                 // storage instead of marking it obsolete
                 reclaims.push((target_slot, *info));
-                continue;
             }
-            self.accounts_index
-                .upsert(target_slot, pubkey, *info, &mut reclaims);
         }
-        self.hot_index.flushed(
-            target_slot,
-            (0..infos.len()).map(|i| (accounts.pubkey(i), infos[i])),
-        );
         reclaims
     }
 
@@ -3156,9 +3189,10 @@ impl AccountsDb {
         assert_eq!(infos.len(), accounts.len());
         let target_slot = accounts.target_slot();
 
+        // The moved version is the main index's, a hot index's, or both after a full snapshot
         for ((old_slot, pubkey), info) in accounts.slots_and_pubkeys().zip(infos) {
             self.accounts_index
-                .replace(target_slot, old_slot, pubkey, *info);
+                .replace_if_at(target_slot, old_slot, pubkey, *info);
         }
         self.hot_index.shrunk(
             target_slot,
@@ -3482,15 +3516,11 @@ impl AccountsDb {
             let pubkey = accounts.pubkey(index);
             let stored = accounts.data_len(index) >= MIN_DATA_LEN_TO_READ_CACHE_ON_FLUSH
                 && accounts.account(index, |account| {
-                    self.accounts_index
-                        .if_newest_and_then(pubkey, slot, || {
-                            self.read_only_accounts_cache.store(
-                                *pubkey,
-                                slot,
-                                account.take_account(),
-                            )
-                        })
-                        .is_some()
+                    self.if_newest_and_then(pubkey, slot, || {
+                        self.read_only_accounts_cache
+                            .store(*pubkey, slot, account.take_account())
+                    })
+                    .is_some()
                 });
             if !stored {
                 self.read_only_accounts_cache
@@ -3555,10 +3585,18 @@ impl AccountsDb {
             // so return it
             Some(cached_account.lamports() == 0)
         } else {
-            self.accounts_index
-                .get_with_and_then(pubkey, ancestors, true, |slot_list_item| {
-                    slot_list_item.info().is_zero_lamport()
-                })
+            match self.hot_index_get_and_then(pubkey, Some(ancestors), |_slot, info| {
+                info.is_zero_lamport()
+            }) {
+                HotLookup::Found(is_zero_lamport) => Some(is_zero_lamport),
+                HotLookup::NotFound => None,
+                HotLookup::NotHot => self.accounts_index.get_with_and_then(
+                    pubkey,
+                    ancestors,
+                    true,
+                    |slot_list_item| slot_list_item.info().is_zero_lamport(),
+                ),
+            }
         }
     }
 
@@ -3710,16 +3748,6 @@ impl AccountsDb {
                     read_cache_stats.evict_run_count,
                     i64
                 ),
-                (
-                    "purge_exact_us",
-                    self.stats.purge_exact_us.swap(0, Ordering::Relaxed),
-                    i64
-                ),
-                (
-                    "purge_exact_count",
-                    self.stats.purge_exact_count.swap(0, Ordering::Relaxed),
-                    i64
-                ),
             );
 
             datapoint_info!(
@@ -3807,7 +3835,20 @@ impl AccountsDb {
     /// Prepares the hot index for a full snapshot at `slot`: the snapshot holds every change up to
     /// `slot`, so the hot index no longer needs them
     pub fn hot_index_full_snapshot(&self, slot: Slot) {
-        self.hot_index.remove_sealed(slot);
+        let (_, merge_us) = measure_us!(self.hot_index.remove_sealed(slot, |pubkey, stored| {
+            match stored {
+                Below::Stored { storage_slot, info } => {
+                    self.accounts_index.set(storage_slot, pubkey, info)
+                }
+                Below::Nothing => self.accounts_index.delete(pubkey, &mut Vec::new()),
+                Below::Unknown => {}
+            }
+        }));
+        datapoint_info!(
+            "hot_index_full_snapshot",
+            ("slot", slot, i64),
+            ("merge_us", merge_us, i64),
+        );
     }
 
     /// Starts tracking changes since the full snapshot at `full_snapshot_slot` in the hot index,
@@ -3842,11 +3883,13 @@ impl AccountsDb {
                     let newest = entry.map(|entry| *entry.read_item());
                     (false, newest)
                 });
+                // Startup leaves one version of each account alive in storage
                 let entry = match newest {
                     Some((slot, _info)) if slot <= full_snapshot_slot => return None,
                     Some((slot, info)) if info.is_zero_lamport() => HotEntry {
                         slot,
                         location: HotLocation::Tombstone,
+                        below: Below::Nothing,
                     },
                     Some((slot, info)) => HotEntry {
                         slot,
@@ -3854,10 +3897,12 @@ impl AccountsDb {
                             storage_slot: slot,
                             info,
                         },
+                        below: Below::Nothing,
                     },
                     None => HotEntry {
                         slot: stored_slot,
                         location: HotLocation::Tombstone,
+                        below: Below::Nothing,
                     },
                 };
                 Some((pubkey, entry))
@@ -3868,6 +3913,27 @@ impl AccountsDb {
              {full_snapshot_slot}",
             entries.len(),
         );
+
+        // The main index holds the newest version of every account, but must hold the state at
+        // the full snapshot: the newest version up to it, which a newer one displaced at startup,
+        // or none. That version is obsolete, as when a flush supersedes it.
+        let mut at_full_snapshot = ahash::HashMap::<Pubkey, (Slot, AccountInfo)>::default();
+        for (slot, pubkey, info) in std::mem::take(&mut *self.startup_displaced.lock().unwrap()) {
+            if slot <= full_snapshot_slot {
+                let newest = at_full_snapshot.entry(pubkey).or_insert((slot, info));
+                if slot > newest.0 {
+                    *newest = (slot, info);
+                }
+            }
+        }
+        entries.par_iter().for_each(|(pubkey, _entry)| {
+            match at_full_snapshot.get(pubkey) {
+                Some(&(slot, info)) if !info.is_zero_lamport() => {
+                    self.accounts_index.set(slot, pubkey, info)
+                }
+                _ => self.accounts_index.delete(pubkey, &mut Vec::new()),
+            }
+        });
         self.hot_index.enable(full_snapshot_slot, entries);
     }
 
@@ -3883,6 +3949,13 @@ impl AccountsDb {
         full_snapshot_slot: Slot,
     ) -> Option<IncrementalAccounts> {
         // Single threaded, to not take more than the background service's own thread
+        // The main index holds the state at the full snapshot, and doesn't change while the hot
+        // index merges, so it says which closed accounts the full snapshot has
+        let existed_at_full_snapshot = |pubkey: &Pubkey| {
+            self.accounts_index
+                .get_and_then(pubkey, |entry| (false, entry.is_some()))
+        };
+        let mut num_tombstones_skipped = 0;
         let (mut stored, mut tombstones, found_cached) = self
             .hot_index
             .merge_sealed(slot, |hot_full_snapshot_slot, entries| {
@@ -3900,13 +3973,23 @@ impl AccountsDb {
                                 info.store_id(),
                                 info.offset(),
                             )),
-                            HotLocation::Tombstone => tombstones.push((entry.slot, *item.key())),
+                            // Only accounts the full snapshot has need a tombstone to close them
+                            HotLocation::Tombstone if existed_at_full_snapshot(item.key()) => {
+                                tombstones.push((entry.slot, *item.key()))
+                            }
+                            HotLocation::Tombstone => num_tombstones_skipped += 1,
                         }
                     }
                     (stored, tombstones, found_cached)
                 })
             })
             .flatten()?;
+        info!(
+            "Incremental snapshot at {slot}: {} stored accounts, {} tombstones, \
+             {num_tombstones_skipped} accounts created and closed since the full snapshot skipped",
+            stored.len(),
+            tombstones.len(),
+        );
         if found_cached {
             error!("A hot index entry is cached, but every root up to {slot} is flushed");
             return None;
@@ -4481,6 +4564,7 @@ impl AccountsDb {
         let slot_marked_obsolete = max_slot.expect("must scan at least one storage");
         let obsolete_account_stats =
             self.mark_obsolete_accounts_at_startup(slot_marked_obsolete, &displaced_by_bin);
+        *self.startup_displaced.lock().unwrap() = displaced_by_bin.into_iter().flatten().collect();
 
         mark_obsolete_accounts_time.stop();
         timings.mark_obsolete_accounts_us = mark_obsolete_accounts_time.as_us();
@@ -4798,7 +4882,37 @@ impl AccountsDb {
     /// Is `pubkey` in the db?
     #[cfg(feature = "dev-context-only-utils")]
     pub fn contains(&self, pubkey: &Pubkey) -> bool {
-        self.accounts_cache.contains_pubkey(pubkey) || self.accounts_index.contains(pubkey)
+        self.accounts_cache.contains_pubkey(pubkey)
+            || self.newest_stored_for_tests(pubkey).is_some()
+    }
+
+    /// The newest version of `pubkey` in storage, from the hot index or else the main index
+    #[cfg(feature = "dev-context-only-utils")]
+    pub fn newest_stored_for_tests(&self, pubkey: &Pubkey) -> Option<(Slot, AccountInfo)> {
+        match self.hot_index_get_and_then(pubkey, None, |slot, info| (slot, info)) {
+            HotLookup::Found(found) => Some(found),
+            HotLookup::NotFound => None,
+            HotLookup::NotHot => self
+                .accounts_index
+                .get_and_then(pubkey, |entry| (false, entry.map(|entry| *entry.read_item()))),
+        }
+    }
+
+    /// Merges every flushed change so far into the main index, as a full snapshot at `slot`
+    /// does. Every root must be flushed, and none may be newer than `slot`.
+    pub fn merge_hot_index_into_main(&self, slot: Slot) {
+        self.seal_hot_index(slot);
+        self.hot_index_full_snapshot(slot);
+    }
+
+    #[cfg(feature = "dev-context-only-utils")]
+    pub fn full_snapshot_for_tests(&self, slot: Slot) {
+        self.merge_hot_index_into_main(slot);
+    }
+
+    /// Roughly how many accounts the index holds, as a hint for sizing it at startup
+    pub fn num_accounts_hint(&self) -> usize {
+        self.accounts_index.num_accounts() + self.hot_index.size().0
     }
 
     pub fn check_accounts(&self, pubkeys: &[Pubkey], slot: Slot, num: usize, count: usize) {

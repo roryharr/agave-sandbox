@@ -509,6 +509,27 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> InMemAccountsIndex<T,
         }
     }
 
+    /// Replaces the entry for `pubkey` with `new_item` if it is at `old_slot`
+    pub fn replace_if_at(&self, pubkey: &Pubkey, new_item: SlotListItem<T>, old_slot: Slot) {
+        let replaced = self.get_internal_inner(pubkey, |entry| {
+            let replaced = entry.is_some_and(|entry| {
+                let mut item = entry.write_item();
+                let is_at = item.0 == old_slot;
+                if is_at {
+                    *item = new_item;
+                    drop(item);
+                    entry.mark_dirty();
+                }
+                is_at
+            });
+            (replaced, replaced)
+        });
+        if replaced && self.should_write_through {
+            let (slot, account_info) = new_item;
+            self.write_through(pubkey, slot, account_info);
+        }
+    }
+
     /// Replaces the entry for `pubkey`, which must be at `old_slot`, with `new_item`.
     ///
     /// Panics if `pubkey` is not in the index or its entry is not at `old_slot`.

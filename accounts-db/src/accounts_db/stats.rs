@@ -14,8 +14,6 @@ pub struct AccountsStats {
     pub stakes_cache_check_and_store_us: AtomicU64,
     pub create_store_count: AtomicU64,
     pub dropped_stores: AtomicU64,
-    pub purge_exact_us: AtomicU64,
-    pub purge_exact_count: AtomicU64,
 }
 
 /// Stats from storing accounts unfrozen (i.e. to the write cache)
