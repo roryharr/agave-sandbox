@@ -1,8 +1,8 @@
 use {
     super::{
-        DiskIndexValue, IndexValue, ReclaimsSlotList, SlotList, SlotListItem, UpsertReclaim,
+        DiskIndexValue, IndexValue, ReclaimsSlotList, SlotList, SlotListItem,
         account_map_entry::{
-            AccountMapEntry, AccountMapEntryMeta, PreAllocatedAccountMapEntry, SlotListWriteGuard,
+            AccountMapEntry, AccountMapEntryMeta, PreAllocatedAccountMapEntry,
         },
         bucket_map_holder::{Age, AtomicAge, BucketMapHolder},
         stats::Stats,
@@ -31,8 +31,6 @@ pub struct StartupStats {
 }
 
 type BinMap<T> = HashMap<Pubkey, Box<AccountMapEntry<T>>, ahash::RandomState, PageAllocator>;
-type BinEntry<'a, T> =
-    Entry<'a, Pubkey, Box<AccountMapEntry<T>>, ahash::RandomState, PageAllocator>;
 // Allocator that backs the table's end with huge pages when the table size isn't a multiple of the
 // huge page size. This speeds up hashbrown's hot path, which probes the control bytes at the end.
 const BIN_MAP_ALLOC: PageAllocator =
@@ -79,10 +77,12 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> Debug for InMemAccoun
 
 /// An entry was inserted into the index; did it already exist in the index?
 #[derive(Debug)]
-pub enum InsertNewEntryResults {
+pub enum InsertNewEntryResults<T> {
     DidNotExist,
     Existed {
-        other_slot: Option<Slot>,
+        /// Of the existing and the inserted version, the one in the older slot, which the index
+        /// no longer holds
+        displaced: SlotListItem<T>,
         location: ExistedLocation,
     },
 }
@@ -99,13 +99,11 @@ struct StartupInfoDuplicates<T: IndexValue> {
     /// entries that were found to have duplicate index entries.
     /// When all entries have been inserted, these can be resolved and held in memory.
     duplicates: Vec<(Slot, Pubkey, T)>,
-    /// pubkeys that were already added to disk and later found to be duplicates,
-    duplicates_put_on_disk: ahash::HashSet<(Slot, Pubkey)>,
 
-    /// (slot, pubkey) pairs that are found to be duplicates when we are
+    /// versions displaced by a newer version of the same pubkey when we are
     /// starting from in-memory only index. This field is used only when disk
     /// index is disabled.
-    duplicates_from_in_memory_only: Vec<(Slot, Pubkey)>,
+    displaced_from_in_memory_only: Vec<(Slot, Pubkey, T)>,
 }
 
 #[derive(Default, Debug)]
@@ -323,140 +321,51 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> InMemAccountsIndex<T,
         })
     }
 
-    fn remove_if_slot_list_empty_value(&self, is_empty: bool) -> bool {
-        if is_empty {
-            self.stats().inc_delete();
-            true
-        } else {
-            false
-        }
-    }
-
     fn delete_disk_key(&self, pubkey: &Pubkey) {
         if let Some(disk) = self.bucket.as_ref() {
             disk.delete_key(pubkey)
         }
     }
 
-    /// return false if the entry is in the index (disk or memory) and has a slot list len > 0
-    /// return true in all other cases, including if the entry is NOT in the index at all
-    fn remove_if_slot_list_empty_entry(&self, entry: BinEntry<T>) -> bool {
-        match entry {
-            Entry::Occupied(occupied) => {
-                let result = self
-                    .remove_if_slot_list_empty_value(occupied.get().slot_list_lock_read_len() == 0);
-                if result {
-                    // note there is a potential race here that has existed.
-                    // if someone else holds the arc,
-                    //  then they think the item is still in the index and can make modifications.
-                    // We have to have a write lock to the map here, which means nobody else can get
-                    //  the arc, but someone may already have retrieved a clone of it.
-                    // account index in_mem flushing is one such possibility
-                    self.delete_disk_key(occupied.key());
-                    self.stats().dec_mem_count();
-                    occupied.remove();
-                }
-                result
-            }
-            Entry::Vacant(vacant) => {
-                // not in cache, look on disk
-                let entry_disk = self.load_from_disk(vacant.key());
-                match entry_disk {
-                    Some(entry_disk) => {
-                        // on disk
-                        if self.remove_if_slot_list_empty_value(entry_disk.is_empty()) {
-                            // not in cache, but on disk, so just delete from disk
-                            self.delete_disk_key(vacant.key());
-                            true
-                        } else {
-                            // could insert into cache here, but not required for correctness and value is unclear
-                            false
-                        }
-                    }
-                    None => true, // not in cache or on disk, but slot list is 'empty' and entry is not in index, so return true
-                }
-            }
-        }
-    }
-
-    /// Drain the slot list for `pubkey` into `reclaims` and remove the pubkey from the index.
-    /// Does nothing if `pubkey` was never indexed.
-    pub fn delete(&self, pubkey: &Pubkey, reclaims: &mut ReclaimsSlotList<T>) {
-        let mut map = self.map_internal.write().unwrap();
-        match map.entry(*pubkey) {
-            Entry::Occupied(occupied) => {
-                let mut slot_list = occupied.get().slot_list_write_lock();
-                reclaims.extend(slot_list.iter().copied());
-                slot_list.clear();
-                drop(slot_list);
-                // The slot list is now empty, so this always removes the entry
-                // (and the disk key) via the shared removal path.
-                self.remove_if_slot_list_empty_entry(Entry::Occupied(occupied));
-            }
-            Entry::Vacant(vacant) => {
-                // Disk-only entry: load the entry from disk and drain slot list into reclaims
-                // then delete the entry from disk.
-                if let Some(slot_list) = self.load_from_disk(vacant.key()) {
-                    reclaims.extend(
-                        slot_list
-                            .into_iter()
-                            .map(|(slot, account_info)| (slot, account_info.into())),
-                    );
-                    self.delete_disk_key(vacant.key());
-                    self.stats().inc_delete();
-                }
-            }
-        }
-    }
-
-    // If the slot list for pubkey exists in the index and is empty, remove the index entry for pubkey and return true.
-    // Return false otherwise.
-    pub fn remove_if_slot_list_empty(&self, pubkey: Pubkey) -> bool {
+    /// Removes `pubkey` from the index, in-mem and on disk, if `predicate` is true for its item
+    ///
+    /// Returns the removed item, or None if `pubkey` is not in the index or was kept.
+    pub fn remove_if(
+        &self,
+        pubkey: &Pubkey,
+        predicate: impl FnOnce(&SlotListItem<T>) -> bool,
+    ) -> Option<SlotListItem<T>> {
         let mut m = Measure::start("entry");
         let mut map = self.map_internal.write().unwrap();
         let capacity_pre = map.capacity();
-        let entry = map.entry(pubkey);
+        let entry = map.entry(*pubkey);
         m.stop();
         let found = matches!(entry, Entry::Occupied(_));
-        let result = self.remove_if_slot_list_empty_entry(entry);
+        let removed = match entry {
+            Entry::Occupied(occupied) => {
+                let item = *occupied.get().read_item();
+                predicate(&item).then(|| {
+                    self.delete_disk_key(occupied.key());
+                    self.stats().dec_mem_count();
+                    occupied.remove();
+                    item
+                })
+            }
+            Entry::Vacant(vacant) => self
+                .load_account_entry_from_disk(vacant.key())
+                .map(|entry| *entry.read_item())
+                .filter(predicate)
+                .inspect(|_| self.delete_disk_key(vacant.key())),
+        };
+        if removed.is_some() {
+            self.stats().inc_delete();
+        }
         let capacity_post = map.capacity();
         drop(map);
         self.stats()
             .update_in_mem_capacity(capacity_pre, capacity_post);
         self.update_entry_stats(m, found);
-        result
-    }
-
-    /// Call `user_fn` with a write lock of the slot list.
-    /// The entry is always marked dirty after `user_fn` returns, regardless of whether
-    /// `user_fn` modifies the slot list — callers should ideally know they will modify it.
-    /// When write-through is active and the resulting slot list has exactly one entry, the entry
-    /// is additionally flushed to disk immediately and the dirty flag may be cleared.
-    pub(crate) fn slot_list_mut<RT>(
-        &self,
-        pubkey: &Pubkey,
-        user_fn: impl FnOnce(&mut SlotListWriteGuard<T>) -> RT,
-    ) -> Option<RT> {
-        let mut write_through_args: Option<(Slot, T)> = None;
-        let result = self.get_internal_inner(pubkey, |entry| {
-            (
-                true,
-                entry.map(|entry| {
-                    let mut slot_list = entry.slot_list_write_lock();
-                    let result = user_fn(&mut slot_list);
-                    // always mark dirty unconditionally, even if user_fn made no changes
-                    entry.mark_dirty();
-                    if self.should_write_through && slot_list.len() == 1 {
-                        write_through_args = Some(slot_list[0]);
-                    }
-                    result
-                }),
-            )
-        });
-        if let Some((slot, account_info)) = write_through_args {
-            self.write_through(pubkey, slot, account_info);
-        }
-        result
+        removed
     }
 
     /// Writes `disk_entry` for `pubkey` to `disk`, retrying after a grow if needed.
@@ -498,137 +407,40 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> InMemAccountsIndex<T,
         Self::update_stat(&self.stats().flush_grow_us, grow_us);
         self.get_only_in_mem(pubkey, false, |entry| {
             if let Some(entry) = entry {
-                let slot_list = entry.slot_list_read_lock();
-                if slot_list.len() == 1 && slot_list[0] == (slot, account_info) {
+                let item = entry.read_item();
+                if *item == (slot, account_info) {
                     entry.clear_dirty();
                 }
             }
         });
     }
 
-    /// If the in-mem entry for pubkey is `slot_list.len() == 1` and currently dirty, write it
-    /// through to disk
+    /// If the in-mem entry for pubkey is dirty, write it through to disk
     pub fn try_write_through(&self, pubkey: &Pubkey) {
         let to_write = self.get_only_in_mem(pubkey, false, |entry| {
-            entry.and_then(|entry| {
-                if !entry.dirty() {
-                    return None;
-                }
-
-                let slot_list = entry.slot_list_read_lock();
-                match &slot_list[..] {
-                    [info] => Some(*info),
-                    _ => None,
-                }
-            })
+            entry
+                .filter(|entry| entry.dirty())
+                .map(|entry| *entry.read_item())
         });
         if let Some((slot, info)) = to_write {
             self.write_through(pubkey, slot, info);
         }
     }
 
-    /// Clean the slot list by removing all slot_list items older than the max_slot.
-    /// Note: This must only be called on startup, and reclaims must be reclaimed.
-    pub(crate) fn clean_slot_list_on_startup(
-        &self,
-        pubkey: &Pubkey,
-        reclaims: &mut ReclaimsSlotList<T>,
-    ) {
-        self.slot_list_mut(pubkey, |slot_list| {
-            let max_slot = slot_list
-                .iter()
-                .map(|(slot, _account)| *slot)
-                .max()
-                .expect("Slot list has entries");
-
-            let count = slot_list.retain_and_count(|(slot, value)| {
-                // keep the newest entry, and reclaim all others
-                if *slot < max_slot {
-                    reclaims.push((*slot, *value));
-                    false
-                } else {
-                    true
-                }
-            });
-
-            assert_eq!(
-                count, 1,
-                "Slot list should have exactly one entry after cleaning"
-            );
-        })
-        .expect("Expected entry to exist in accounts index");
-    }
-
+    /// Makes `new_value` the entry for `pubkey`, pushing the version it replaces into `reclaims`
     pub fn upsert(
         &self,
         pubkey: &Pubkey,
         new_value: PreAllocatedAccountMapEntry<T>,
-        other_slot: Option<Slot>,
         reclaims: &mut ReclaimsSlotList<T>,
-        reclaim: UpsertReclaim,
     ) {
-        let (slot, account_info) = new_value.into();
-
-        self.get_or_create_index_entry_for_pubkey(pubkey, |entry| {
-            let slot_list_length = Self::lock_and_update_slot_list(
-                entry,
-                (slot, account_info),
-                other_slot,
-                reclaims,
-                reclaim,
-            );
-            self.set_age_to_future(entry, slot_list_length > 1);
-        });
-    }
-
-    /// Replaces the slot list entry at `old_slot` with `new_item`.
-    ///
-    /// Panics if `old_slot` is not present in the slot list, or if more than one entry at
-    /// `old_slot` is found (which would indicate prior corruption).
-    pub fn replace(&self, pubkey: &Pubkey, new_item: SlotListItem<T>, old_slot: Slot) {
-        let mut should_write_through = false;
-
-        self.get_or_create_index_entry_for_pubkey(pubkey, |entry| {
-            let mut slot_list = entry.slot_list_write_lock();
-            let mut found_slot = false;
-            let slot_list_length = slot_list.retain_and_count(|cur_item| {
-                if cur_item.0 == old_slot {
-                    assert!(
-                        !found_slot,
-                        "duplicate entry at slot {old_slot} in slot_list"
-                    );
-                    found_slot = true;
-                    *cur_item = new_item;
-                }
-                true
-            });
-            assert!(
-                found_slot,
-                "Expected to find a slot to replace in the slot list"
-            );
-            entry.mark_dirty();
-
-            should_write_through = self.should_write_through && slot_list_length == 1;
-        });
-        if should_write_through {
-            let (slot, account_info) = new_item;
-            self.write_through(pubkey, slot, account_info);
-        }
-    }
-
-    /// Gets an entry for `pubkey` and calls `callback` with it.
-    /// If the entry is not in the index, an empty entry will be created and passed to `callback`.
-    /// If the entry is in the index, it will be passed to `callback` as is.
-    pub fn get_or_create_index_entry_for_pubkey(
-        &self,
-        pubkey: &Pubkey,
-        callback: impl FnOnce(&AccountMapEntry<T>),
-    ) {
+        let new_item = new_value.into();
         let mut updated_in_mem = true;
         // try to get it just from memory first using only a read lock
         self.get_only_in_mem(pubkey, false, |entry| {
             if let Some(entry) = entry {
-                callback(entry);
+                Self::lock_and_update_slot_list(entry, new_item, reclaims);
+                self.set_age_to_future(entry, false);
             } else {
                 let stats = self.stats();
                 let mut m = Measure::start("entry");
@@ -660,37 +472,29 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> InMemAccountsIndex<T,
                 m.stop();
                 let found = matches!(entry, Entry::Occupied(_));
                 match entry {
-                    Entry::Occupied(mut occupied) => {
-                        let current = occupied.get_mut();
-                        callback(current);
+                    Entry::Occupied(occupied) => {
+                        let current = occupied.get();
+                        Self::lock_and_update_slot_list(current, new_item, reclaims);
+                        self.set_age_to_future(current, false);
                     }
                     Entry::Vacant(vacant) => {
                         // not in cache, look on disk
                         updated_in_mem = false;
-
-                        // go to in-mem cache first
                         let disk_entry = self.load_account_entry_from_disk(vacant.key());
-                        let new_value = if let Some(disk_entry) = disk_entry {
-                            // on disk, so merge new_value with what was on disk
+                        let new_entry = if let Some(disk_entry) = disk_entry {
+                            Self::lock_and_update_slot_list(&disk_entry, new_item, reclaims);
                             disk_entry
                         } else {
                             // not on disk, so insert new thing
                             self.stats().inc_insert();
                             AccountMapEntry::new(
-                                SlotList::new(),
+                                new_item,
                                 AccountMapEntryMeta::new_dirty(&self.storage, true),
                             )
                         };
-                        callback(&new_value);
-
-                        // Ensure that after callback there is an item in the slot list
-                        assert_ne!(
-                            new_value.slot_list_lock_read_len(),
-                            0,
-                            "Callback must insert item into slot list"
-                        );
-                        assert!(new_value.dirty());
-                        vacant.insert(Box::new(new_value));
+                        self.set_age_to_future(&new_entry, false);
+                        assert!(new_entry.dirty());
+                        vacant.insert(Box::new(new_entry));
                         stats.inc_mem_count();
                     }
                 };
@@ -705,6 +509,27 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> InMemAccountsIndex<T,
         }
     }
 
+    /// Replaces the entry for `pubkey`, which must be at `old_slot`, with `new_item`.
+    ///
+    /// Panics if `pubkey` is not in the index or its entry is not at `old_slot`.
+    pub fn replace(&self, pubkey: &Pubkey, new_item: SlotListItem<T>, old_slot: Slot) {
+        let found = self.get_internal_inner(pubkey, |entry| {
+            let found = entry.map(|entry| {
+                let mut item = entry.write_item();
+                assert_eq!(item.0, old_slot, "Expected to find {old_slot} to replace");
+                *item = new_item;
+                drop(item);
+                entry.mark_dirty();
+            });
+            (true, found)
+        });
+        assert!(found.is_some(), "Expected {pubkey} to be in the index");
+        if self.should_write_through {
+            let (slot, account_info) = new_item;
+            self.write_through(pubkey, slot, account_info);
+        }
+    }
+
     fn update_entry_stats(&self, stopped_measure: Measure, found: bool) {
         let stats = self.stats();
         let (count, time) = if found {
@@ -716,105 +541,41 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> InMemAccountsIndex<T,
         Self::update_stat(count, 1);
     }
 
-    /// Try to update an item in the slot list the given `slot` If an item for the slot
-    /// already exists in the list, remove the older item, add it to `reclaims`, and insert
-    /// the new item.
-    /// if 'other_slot' is some, then remove any entries in the slot list at 'other_slot' instead
-    /// if UpsertReclaim is RemoveOldSlots, remove all uncached slots older than 'slot'
-    /// and add them to reclaims
-    /// Note:: This function only supports uncached types `T`.
+    /// Makes `new_item` the entry in `current`, pushing the version it replaces into `reclaims`
     fn lock_and_update_slot_list(
         current: &AccountMapEntry<T>,
-        new_value: SlotListItem<T>,
-        other_slot: Option<Slot>,
+        new_item: SlotListItem<T>,
         reclaims: &mut ReclaimsSlotList<T>,
-        reclaim: UpsertReclaim,
-    ) -> usize {
-        let mut slot_list = current.slot_list_write_lock();
-        let (slot, new_entry) = new_value;
-        let slot_list_len = Self::update_slot_list(
-            &mut slot_list,
-            slot,
-            new_entry,
-            other_slot,
-            reclaims,
-            reclaim,
-        );
-
+    ) {
+        let mut item = current.write_item();
+        Self::update_slot_list(&mut item, new_item, reclaims);
+        drop(item);
         current.mark_dirty();
-        slot_list_len
     }
 
-    /// Modifies the slot_list by replacing or appending entries.
-    ///
-    /// - Replaces any entry at `slot` or `other_slot` with `account_info`.
-    /// - Appends `account_info` to the slot list if `slot` did not exist previously.
-    /// - If UpsertReclaim is ReclaimOldSlots, remove all uncached entries older than `slot`
-    ///   and add them to reclaims
-    ///
-    /// Returns the final length of the slot list.
+    /// Makes `new_item` the item in `existing`, pushing the item it replaces into `reclaims`.
+    /// Panics if the replaced item is newer than `new_item`.
     fn update_slot_list(
-        slot_list: &mut SlotListWriteGuard<T>,
-        slot: Slot,
-        account_info: T,
-        other_slot: Option<Slot>,
+        existing: &mut SlotListItem<T>,
+        new_item: SlotListItem<T>,
         reclaims: &mut ReclaimsSlotList<T>,
-        reclaim: UpsertReclaim,
-    ) -> usize {
-        let old_slot = other_slot.unwrap_or(slot);
-
-        // If we find an existing account at old_slot, replace it rather than adding a new entry to the list
-        let mut found_slot = false;
-        let mut final_len = slot_list.retain_and_count(|cur_item| {
-            let (cur_slot, _) = cur_item;
-            if *cur_slot == old_slot {
-                // Ensure we only find one!
-                assert!(!found_slot);
-
-                // Replace the item
-                let reclaim_item = mem::replace(cur_item, (slot, account_info));
-                match reclaim {
-                    UpsertReclaim::ReclaimOldSlots => {
-                        reclaims.push(reclaim_item);
-                    }
-                    UpsertReclaim::IgnoreReclaims => {
-                        // do nothing. nothing to assert. nothing to return in reclaims
-                    }
-                }
-
-                found_slot = true;
-            } else if reclaim == UpsertReclaim::ReclaimOldSlots {
-                if *cur_slot < slot {
-                    reclaims.push(*cur_item);
-                    return false;
-                }
-            } else {
-                // Slot is new item that is being added to the slot list
-                // If slot is already in the slot list, it must be replaced otherwise it will
-                // lead to the same slot being duplicated in the list
-                assert_ne!(
-                    *cur_slot, slot,
-                    "slot_list has slot in slot_list but is not replacing it"
-                );
-            }
-            true
-        });
-
-        if !found_slot {
-            // if we make it here, we did not find the slot in the list
-            slot_list.push((slot, account_info));
-            final_len += 1;
-        }
-        final_len
+    ) {
+        assert!(
+            existing.0 <= new_item.0,
+            "slot {} would replace newer slot {} in the index",
+            new_item.0,
+            existing.0,
+        );
+        reclaims.push(mem::replace(existing, new_item));
     }
 
     // convert from raw data on disk to AccountMapEntry, set to age in future
     fn disk_to_cache_entry(&self, slot_list: SlotList<U>) -> AccountMapEntry<T> {
+        let &[(slot, info)] = slot_list.as_slice() else {
+            panic!("disk index entry must have exactly one item: {}", slot_list.len());
+        };
         AccountMapEntry::new(
-            slot_list
-                .into_iter()
-                .map(|(slot, info)| (slot, info.into()))
-                .collect(),
+            (slot, info.into()),
             AccountMapEntryMeta::new_clean(&self.storage),
         )
     }
@@ -837,20 +598,35 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> InMemAccountsIndex<T,
             .fetch_add(m.end_as_us(), Ordering::Relaxed);
     }
 
-    pub fn startup_update_duplicates_from_in_memory_only(
-        &self,
-        items: impl IntoIterator<Item = (Slot, Pubkey)>,
-    ) {
+    pub fn startup_add_displaced_from_in_memory_only(&self, displaced: (Slot, Pubkey, T)) {
         assert!(self.storage.get_startup());
         assert!(self.bucket.is_none());
 
         let mut duplicates = self.startup_info.duplicates.lock().unwrap();
-        duplicates.duplicates_from_in_memory_only.extend(items);
+        duplicates.displaced_from_in_memory_only.push(displaced);
     }
 
-    /// Upsert `new_entry` for `pubkey` into the primary index
+    /// Keeps the newer of `current`'s version and `new_item`, returning the other one
+    fn keep_newest(current: &AccountMapEntry<T>, new_item: SlotListItem<T>) -> SlotListItem<T> {
+        let mut existing = current.write_item();
+        assert_ne!(
+            existing.0, new_item.0,
+            "illegal account state: found an account with multiple versions in a single slot",
+        );
+        if new_item.0 > existing.0 {
+            let displaced = mem::replace(&mut *existing, new_item);
+            drop(existing);
+            current.mark_dirty();
+            displaced
+        } else {
+            new_item
+        }
+    }
+
+    /// Inserts `new_entry` for `pubkey` into the primary index, keeping only the version in the
+    /// newer slot if `pubkey` already has one
     ///
-    /// Returns info about existing entries for `pubkey`.
+    /// Returns info about the existing entry for `pubkey`, including the displaced version.
     ///
     /// This fn is only called at startup. The return information is used by the callers to
     /// batch-update accounts index stats.
@@ -858,106 +634,35 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> InMemAccountsIndex<T,
         &self,
         pubkey: Pubkey,
         new_entry: PreAllocatedAccountMapEntry<T>,
-    ) -> InsertNewEntryResults {
+    ) -> InsertNewEntryResults<T> {
         let mut map = self.map_internal.write().unwrap();
-        let entry = map.entry(pubkey);
-        let mut other_slot = None;
-        let (found_in_mem, already_existed) = match entry {
+        match map.entry(pubkey) {
             Entry::Occupied(occupied) => {
                 // in cache, so merge into cache
-                let (slot, account_info) = new_entry.into();
-
-                let slot_list = occupied.get().slot_list_read_lock();
-                #[cfg(debug_assertions)]
-                if slot_list
-                    .iter()
-                    .any(|(existing_slot, _)| *existing_slot == slot)
-                {
-                    log::warn!(
-                        "Accounts may only be stored once per slot: slot {slot}, pubkey {pubkey}"
-                    );
+                let displaced = Self::keep_newest(occupied.get(), new_entry.into());
+                InsertNewEntryResults::Existed {
+                    displaced,
+                    location: ExistedLocation::InMem,
                 }
-
-                // If there is only one entry in the slot list, it means that
-                // the previous entry inserted was a duplicate, which should be
-                // added to the duplicates list too. Note that we only need to do
-                // this for slot_list.len() == 1. For slot_list.len() > 1, the
-                // items, previously inserted into the slot_list, have already
-                // been added. We don't need to add them again.
-                if slot_list.len() == 1 {
-                    other_slot = Some(slot_list[0].0);
-                }
-                drop(slot_list);
-
-                let updated_slot_list_len = Self::lock_and_update_slot_list(
-                    occupied.get(),
-                    (slot, account_info),
-                    None, // should be None because we don't expect a different slot # during index generation
-                    &mut ReclaimsSlotList::new(),
-                    UpsertReclaim::IgnoreReclaims,
-                );
-
-                // In case of a race condition, multiple threads try to insert
-                // to the same pubkey with different slots. We only need to
-                // record `other_slot` once. If the slot list length after
-                // update is not 2, it means that someone else has already
-                // recorded `other_slot` before us. Therefore, We don't need to
-                // record it again.
-                if updated_slot_list_len != 2 {
-                    // clear `other_slot` if we don't win the race.
-                    other_slot = None;
-                }
-
-                (
-                    true, /* found in mem */
-                    true, /* already existed */
-                )
             }
             Entry::Vacant(vacant) => {
                 // not in cache, look on disk
                 let disk_entry = self.load_account_entry_from_disk(vacant.key());
                 if let Some(disk_entry) = disk_entry {
-                    let (slot, account_info) = new_entry.into();
-                    InMemAccountsIndex::<T, U>::lock_and_update_slot_list(
-                        &disk_entry,
-                        (slot, account_info),
-                        // None because we are inserting the first element in the slot list for this pubkey.
-                        // There can be no 'other' slot in the list.
-                        None,
-                        &mut ReclaimsSlotList::new(),
-                        UpsertReclaim::IgnoreReclaims,
-                    );
+                    let displaced = Self::keep_newest(&disk_entry, new_entry.into());
                     vacant.insert(Box::new(disk_entry));
-                    (
-                        false, /* found in mem */
-                        true,  /* already existed */
-                    )
+                    InsertNewEntryResults::Existed {
+                        displaced,
+                        location: ExistedLocation::OnDisk,
+                    }
                 } else {
                     // not on disk, so insert new thing and we're done
                     let new_entry = new_entry.into_account_map_entry(&self.storage);
                     assert!(new_entry.dirty());
                     vacant.insert(new_entry);
-                    (
-                        false, /* found in mem */
-                        false, /* already existed */
-                    )
+                    InsertNewEntryResults::DidNotExist
                 }
             }
-        };
-        drop(map);
-
-        if already_existed {
-            let location = if found_in_mem {
-                ExistedLocation::InMem
-            } else {
-                ExistedLocation::OnDisk
-            };
-            InsertNewEntryResults::Existed {
-                other_slot,
-                location,
-            }
-        } else {
-            InsertNewEntryResults::DidNotExist
         }
     }
 
@@ -1058,15 +763,9 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> InMemAccountsIndex<T,
             .map(|(index, _entry)| &insert[*index].0)
             .collect();
         let mut count = insert.len() as u64;
-        for (i, duplicate_entry) in duplicate_entries_and_indices {
+        for (i, _duplicate_entry) in duplicate_entries_and_indices {
             let (k, entry) = &insert[i];
             duplicates.duplicates.push((entry.0, *k, entry.1.into()));
-            // accurately account for there being a duplicate for the first entry that was previously added to the disk index.
-            // That entry could not have known yet that it was a duplicate.
-            // It is important to capture each slot with a duplicate because of slot limits applied to clean.
-            duplicates
-                .duplicates_put_on_disk
-                .insert((duplicate_entry.0, *k));
             count -= 1;
         }
 
@@ -1089,9 +788,8 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> InMemAccountsIndex<T,
                 match map.entry(*address) {
                     Entry::Vacant(vacant) => {
                         let index_value = (*disk_index_value).into();
-                        let slot_list = SlotList::from([(*slot, index_value)]);
                         let meta = AccountMapEntryMeta::new_clean(&self.storage);
-                        let account_map_entry = AccountMapEntry::new(slot_list, meta);
+                        let account_map_entry = AccountMapEntry::new((*slot, index_value), meta);
                         vacant.insert(Box::new(account_map_entry));
                     }
                     Entry::Occupied(_occupied) => {
@@ -1131,18 +829,14 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> InMemAccountsIndex<T,
         self.stats().inc_insert_count(count);
     }
 
-    /// pull out all duplicate pubkeys from 'startup_info'
-    /// duplicate pubkeys have a slot list with len > 1
-    /// These were collected for this bin when we did batch inserts in the bg flush threads.
-    /// Insert these into the in-mem index, then return the duplicate (Slot, Pubkey)
-    pub fn populate_and_retrieve_duplicate_keys_from_startup(&self) -> Vec<(Slot, Pubkey)> {
+    /// Inserts the duplicates collected in 'startup_info' for this bin when we did batch inserts
+    /// in the bg flush threads, keeping the newest version of each pubkey in the in-mem index.
+    /// Returns the displaced versions.
+    pub fn populate_and_retrieve_duplicate_keys_from_startup(&self) -> Vec<(Slot, Pubkey, T)> {
         // in order to return accurate and complete duplicates, we must have nothing left remaining to insert
         assert!(self.startup_info.insert.lock().unwrap().is_empty());
 
-        let mut duplicate_items = self.startup_info.duplicates.lock().unwrap();
-        let duplicates = std::mem::take(&mut duplicate_items.duplicates);
-        let duplicates_put_on_disk = std::mem::take(&mut duplicate_items.duplicates_put_on_disk);
-        drop(duplicate_items);
+        let duplicates = mem::take(&mut self.startup_info.duplicates.lock().unwrap().duplicates);
 
         // accumulated stats after inserting pubkeys into the index
         let mut num_did_not_exist = 0;
@@ -1150,28 +844,27 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> InMemAccountsIndex<T,
         let mut num_existed_on_disk = 0;
 
         let storage = self.storage.as_ref();
-        let duplicates = duplicates_put_on_disk
+        let displaced = duplicates
             .into_iter()
-            .chain(duplicates.into_iter().map(|(slot, key, info)| {
+            .filter_map(|(slot, key, info)| {
                 let entry = PreAllocatedAccountMapEntry::new(slot, info, storage, true);
                 match self.insert_new_entry_if_missing_with_lock(key, entry) {
                     InsertNewEntryResults::DidNotExist => {
                         num_did_not_exist += 1;
+                        None
                     }
                     InsertNewEntryResults::Existed {
-                        other_slot: _,
+                        displaced: (displaced_slot, displaced_info),
                         location,
-                    } => match location {
-                        ExistedLocation::InMem => {
-                            num_existed_in_mem += 1;
+                    } => {
+                        match location {
+                            ExistedLocation::InMem => num_existed_in_mem += 1,
+                            ExistedLocation::OnDisk => num_existed_on_disk += 1,
                         }
-                        ExistedLocation::OnDisk => {
-                            num_existed_on_disk += 1;
-                        }
-                    },
-                };
-                (slot, key)
-            }))
+                        Some((displaced_slot, key, displaced_info))
+                    }
+                }
+            })
             .collect();
 
         let stats = self.stats();
@@ -1197,12 +890,12 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> InMemAccountsIndex<T,
             .updates_in_mem
             .fetch_add(num_existed_on_disk, Ordering::Relaxed);
 
-        duplicates
+        displaced
     }
 
-    pub fn startup_take_duplicates_from_in_memory_only(&self) -> Vec<(Slot, Pubkey)> {
+    pub fn startup_take_displaced_from_in_memory_only(&self) -> Vec<(Slot, Pubkey, T)> {
         let mut duplicates = self.startup_info.duplicates.lock().unwrap();
-        std::mem::take(&mut duplicates.duplicates_from_in_memory_only)
+        mem::take(&mut duplicates.displaced_from_in_memory_only)
     }
 
     /// Returns true when the bin's occupancy has crossed its configured thresholds and
@@ -1383,12 +1076,6 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> InMemAccountsIndex<T,
                         continue;
                     }
 
-                    // A clean entry always has a single-slot slot list identical to its disk
-                    // copy: every slot-list mutation marks the entry dirty, and dirty is only
-                    // cleared after a verified single-slot disk write. This keeps multi-slot
-                    // entries in-mem, which ScanFilter::OnlyAbnormal relies on.
-                    assert_eq!(v.slot_list_lock_read_len(), 1, "{k}");
-
                     // all conditions for eviction succeeded, so really evict item from in-mem cache
                     evicted += 1;
                     occupied.remove();
@@ -1510,8 +1197,7 @@ mod tests {
             INDEX_LIMIT_THRESHOLD_FOR_TESTING, IndexLimit, IndexLimitThreshold,
             bucket_map_holder::ThresholdEntriesPerBin,
         },
-        itertools::Itertools,
-        std::{assert_matches, collections::HashMap, iter},
+        std::{collections::HashMap, iter},
         test_case::test_case,
     };
 
@@ -1568,44 +1254,31 @@ mod tests {
     }
 
     #[test]
-    fn test_get_or_create_index_entry_for_pubkey_insert_new() {
+    fn test_upsert_insert_new() {
         let accounts_index = new_for_test::<u64>();
         let pubkey = solana_pubkey::new_rand();
-        let slot = 0;
-
-        let mut callback_called = false;
-        accounts_index.get_or_create_index_entry_for_pubkey(&pubkey, |entry| {
-            assert_eq!(entry.slot_list_lock_read_len(), 0);
-            assert!(entry.dirty());
-            InMemAccountsIndex::<u64, u64>::lock_and_update_slot_list(
-                entry,
-                (slot, 0),
-                None,
-                &mut ReclaimsSlotList::new(),
-                UpsertReclaim::IgnoreReclaims,
-            );
-            callback_called = true;
-        });
-
-        assert!(callback_called);
+        let mut reclaims = ReclaimsSlotList::new();
+        let new_value = PreAllocatedAccountMapEntry::new(0, 7, &accounts_index.storage, true);
+        accounts_index.upsert(&pubkey, new_value, &mut reclaims);
+        assert!(reclaims.is_empty());
 
         // Ensure the entry is now in memory
-        let mut found = false;
         accounts_index.get_only_in_mem(&pubkey, false, |entry| {
-            found = entry.is_some();
+            let entry = entry.unwrap();
+            assert!(entry.dirty());
+            assert_eq!(*entry.read_item(), (0, 7));
         });
-        assert!(found);
     }
 
     #[test]
-    fn test_get_or_create_index_entry_for_pubkey_existing_in_mem() {
+    fn test_upsert_existing_in_mem() {
         let accounts_index = new_for_test::<u64>();
         let pubkey = solana_pubkey::new_rand();
 
         // Insert an entry manually
         let entry = Box::new(AccountMapEntry::new(
-            SlotList::from([(0, 42)]),
-            AccountMapEntryMeta::new_dirty(&accounts_index.storage, true),
+            (0, 42),
+            AccountMapEntryMeta::new_clean(&accounts_index.storage),
         ));
         accounts_index
             .map_internal
@@ -1613,21 +1286,21 @@ mod tests {
             .unwrap()
             .insert(pubkey, entry);
 
-        let mut callback_called = false;
-        accounts_index.get_or_create_index_entry_for_pubkey(&pubkey, |entry| {
-            assert_eq!(entry.slot_list_lock_read_len(), 1);
+        let mut reclaims = ReclaimsSlotList::new();
+        let new_value = PreAllocatedAccountMapEntry::new(1, 7, &accounts_index.storage, true);
+        accounts_index.upsert(&pubkey, new_value, &mut reclaims);
+        assert_eq!(reclaims, [(0, 42)]);
+        accounts_index.get_only_in_mem(&pubkey, false, |entry| {
+            let entry = entry.unwrap();
             assert!(entry.dirty());
-            callback_called = true;
+            assert_eq!(*entry.read_item(), (1, 7));
         });
-
-        assert!(callback_called);
     }
 
     #[test]
-    fn test_get_or_create_index_entry_for_pubkey_existing_on_disk() {
+    fn test_upsert_existing_on_disk() {
         let accounts_index = new_disk_buckets_for_test::<u64>();
         let pubkey = solana_pubkey::new_rand();
-        let slot = 0;
 
         // Simulate an entry on disk
         let disk_entry = &[(0u64, 42u64)];
@@ -1645,28 +1318,17 @@ mod tests {
         });
         assert!(!found);
 
-        let mut callback_called = false;
-        accounts_index.get_or_create_index_entry_for_pubkey(&pubkey, |entry| {
-            assert_eq!(entry.slot_list_lock_read_len(), 1);
-            assert!(!entry.dirty()); // Entry loaded from disk should not be dirty
-            InMemAccountsIndex::<u64, u64>::lock_and_update_slot_list(
-                entry,
-                (slot, 0),
-                None,
-                &mut ReclaimsSlotList::new(),
-                UpsertReclaim::IgnoreReclaims,
-            );
-            callback_called = true;
-        });
-
-        assert!(callback_called);
+        let mut reclaims = ReclaimsSlotList::new();
+        let new_value = PreAllocatedAccountMapEntry::new(1, 7, &accounts_index.storage, true);
+        accounts_index.upsert(&pubkey, new_value, &mut reclaims);
+        assert_eq!(reclaims, [(0, 42)]);
 
         // Ensure the entry is now in memory
-        let mut found = false;
         accounts_index.get_only_in_mem(&pubkey, false, |entry| {
-            found = entry.is_some();
+            let entry = entry.unwrap();
+            assert!(entry.dirty());
+            assert_eq!(*entry.read_item(), (1, 7));
         });
-        assert!(found);
     }
 
     /// Populates `index` with four entries covering the age/dirty matrix, triggers a
@@ -1695,7 +1357,7 @@ mod tests {
         // A clean entry that is *not* in the eviction window.
         // This entry should *not* be eligible for eviction.
         let entry_clean_new = AccountMapEntry::new(
-            SlotList::from([(slot, info)]),
+            (slot, info),
             AccountMapEntryMeta::new_clean(&accounts_index.storage),
         );
         assert!(!entry_clean_new.dirty());
@@ -1703,7 +1365,7 @@ mod tests {
         // A clean entry that *is* in the eviction window.
         // This entry *should* be eligible for eviction.
         let entry_clean_old = AccountMapEntry::new(
-            SlotList::from([(slot + 1, info + 1)]),
+            (slot + 1, info + 1),
             AccountMapEntryMeta::new_clean(&accounts_index.storage),
         );
         entry_clean_old.set_age(accounts_index.storage.current_age());
@@ -1712,7 +1374,7 @@ mod tests {
         // A dirty entry that is *not* in the eviction window.
         // This entry should *not* be eligible for eviction.
         let entry_dirty_new = AccountMapEntry::new(
-            SlotList::from([(slot + 2, info + 2)]),
+            (slot + 2, info + 2),
             AccountMapEntryMeta::new_dirty(&accounts_index.storage, false),
         );
         assert!(entry_dirty_new.dirty());
@@ -1720,7 +1382,7 @@ mod tests {
         // A dirty entry that *is* in the eviction window.
         // The caller asserts the outcome for this entry.
         let entry_dirty_old = AccountMapEntry::new(
-            SlotList::from([(slot + 3, info + 3)]),
+            (slot + 3, info + 3),
             AccountMapEntryMeta::new_dirty(&accounts_index.storage, false),
         );
         entry_dirty_old.set_age(accounts_index.storage.current_age());
@@ -1789,59 +1451,6 @@ mod tests {
         assert!(accounts_index.load_from_disk(&pubkey_dirty_old).is_none());
     }
 
-    /// A multi-slot entry can never be evicted: every slot-list mutation marks the entry dirty,
-    /// and dirty is only cleared after a verified single-slot disk write, so the dirty check in
-    /// `evict_from_cache` pins multi-slot entries in-mem. `ScanFilter::OnlyAbnormal` relies on
-    /// this to find every multi-slot entry without reading the disk index.
-    #[test]
-    fn test_evict_from_cache_skips_multi_slot_entry() {
-        let index = new_should_write_through_for_test(None);
-        let pubkey = solana_pubkey::new_rand();
-        let info = 10;
-
-        // Upsert the same pubkey at two different (uncached) slots so its slot list has two entries
-        for slot in [1, 2] {
-            let new_value = PreAllocatedAccountMapEntry::new(slot, info, &index.storage, true);
-            index.upsert(
-                &pubkey,
-                new_value,
-                None,
-                &mut ReclaimsSlotList::new(),
-                UpsertReclaim::IgnoreReclaims,
-            );
-        }
-
-        // make the entry age-eligible for eviction; only the dirty check keeps it in-mem
-        let current_age = index.storage.current_age();
-        index.get_only_in_mem(&pubkey, false, |entry| {
-            let entry = entry.expect("entry should be in memory");
-            assert_eq!(entry.slot_list_lock_read_len(), 2);
-            assert!(entry.dirty(), "multi-slot entries are always dirty");
-            entry.set_age(current_age);
-        });
-
-        index.evict_from_cache(&[pubkey], current_age, 0);
-
-        index.get_only_in_mem(&pubkey, false, |entry| {
-            let entry = entry.expect("multi-slot entry must stay in memory");
-            assert!(entry.dirty());
-        });
-        assert!(index.load_from_disk(&pubkey).is_none());
-    }
-
-    #[test]
-    #[should_panic(
-        expected = "assertion `left != right` failed: Callback must insert item into slot list"
-    )]
-    fn test_get_or_create_index_entry_for_pubkey_empty_slot_list_assertion() {
-        let accounts_index = new_for_test::<u64>();
-        let pubkey = solana_pubkey::new_rand();
-
-        accounts_index.get_or_create_index_entry_for_pubkey(&pubkey, |_entry| {
-            // Do not modify the slot list, which should trigger the assertion
-        });
-    }
-
     #[test]
     fn test_gather_possible_evict_candidates_with_max_evictions() {
         let current_age = 100;
@@ -1853,9 +1462,8 @@ mod tests {
         let map: HashMap<_, _> = (0..total_entries)
             .map(|i| {
                 let pk = Pubkey::from([i as u8; 32]);
-                let one_element_slot_list = SlotList::from([(0, 0)]);
                 let one_element_slot_list_entry = Box::new(AccountMapEntry::new(
-                    one_element_slot_list,
+                    (0, 0),
                     AccountMapEntryMeta::default(),
                 ));
                 if i % 2 == 0 {
@@ -1898,7 +1506,7 @@ mod tests {
         // Clean entry in the eviction window.
         let pubkey_clean = solana_pubkey::new_rand();
         let entry_clean = Box::new(AccountMapEntry::new(
-            SlotList::from([(slot, 1)]),
+            (slot, 1),
             AccountMapEntryMeta::new_clean(&accounts_index.storage),
         ));
         entry_clean.set_age(current_age);
@@ -1906,7 +1514,7 @@ mod tests {
         // Dirty entry in the eviction window.
         let pubkey_dirty = solana_pubkey::new_rand();
         let entry_dirty = Box::new(AccountMapEntry::new(
-            SlotList::from([(slot + 1, 2)]),
+            (slot + 1, 2),
             AccountMapEntryMeta::new_dirty(&accounts_index.storage, false),
         ));
         entry_dirty.set_age(current_age);
@@ -1949,206 +1557,6 @@ mod tests {
     }
 
     #[test]
-    fn test_update_slot_list_other_reclaim_old_slots() {
-        let reclaim = UpsertReclaim::ReclaimOldSlots;
-        let new_slot = 5;
-        let info = 1;
-        let other_value = info + 1;
-        let at_new_slot = (new_slot, info);
-        let unique_other_slot = new_slot + 1;
-        for other_slot in [Some(new_slot), Some(unique_other_slot), None] {
-            let mut reclaims = ReclaimsSlotList::new();
-            let entry = AccountMapEntry::empty_for_tests();
-            let mut slot_list = entry.slot_list_write_lock();
-            // upserting into empty slot_list, so the new entry is always appended
-            assert_eq!(
-                InMemAccountsIndex::<u64, u64>::update_slot_list(
-                    &mut slot_list,
-                    new_slot,
-                    info,
-                    other_slot,
-                    &mut reclaims,
-                    reclaim
-                ),
-                1,
-                "other_slot: {other_slot:?}"
-            );
-            assert_eq!(slot_list.clone_list(), SlotList::from([at_new_slot]));
-            assert!(reclaims.is_empty());
-        }
-
-        // replace other
-        let entry = AccountMapEntry::new(
-            SlotList::from([(unique_other_slot, other_value)]),
-            AccountMapEntryMeta::default(),
-        );
-        let mut slot_list = entry.slot_list_write_lock();
-        let expected_reclaims = ReclaimsSlotList::from(slot_list.as_ref());
-        let other_slot = Some(unique_other_slot);
-        let mut reclaims = ReclaimsSlotList::new();
-        assert_eq!(
-            // upserting into slot_list that does NOT contain an entry at 'new_slot'
-            // but, it DOES contain an entry at other_slot, so we do NOT add-ref. The assumption is that 'other_slot' is going away
-            // and that the previously held add-ref is now used by 'new_slot'
-            InMemAccountsIndex::<u64, u64>::update_slot_list(
-                &mut slot_list,
-                new_slot,
-                info,
-                other_slot,
-                &mut reclaims,
-                reclaim
-            ),
-            1,
-            "other_slot: {other_slot:?}"
-        );
-        assert_eq!(slot_list.clone_list(), SlotList::from([at_new_slot]));
-        assert_eq!(reclaims, expected_reclaims);
-
-        // nothing will exist at this slot
-        let missing_other_slot = unique_other_slot + 1;
-        let ignored_slot = 10; // bigger than is used elsewhere in the test
-        let ignored_value = info + 10;
-        let reclaimed_slot = 1; // less than is used elsewhere in the test
-        let reclaimed_value = info + 10;
-
-        // build a list of possible contents in the slot_list prior to calling 'update_slot_list'
-        let possible_initial_slot_list_contents = {
-            let mut possible_initial_slot_list_contents = Vec::new();
-
-            // Add ignored slot account_info entries (slots with larger slot #s than 'new_slot' or 'other_slot')
-            possible_initial_slot_list_contents
-                .extend((0..3).map(|i| (ignored_slot + i, ignored_value + i)));
-
-            // Add reclaimed slot account_info entries (slots with smaller slot #s than 'new_slot' or 'other_slot')
-            possible_initial_slot_list_contents
-                .extend((0..3).map(|i| (reclaimed_slot + i, reclaimed_value + i)));
-
-            // Add account_info for 'new_slot'
-            possible_initial_slot_list_contents.push(at_new_slot);
-            // Add account_info for 'other_slot'
-            possible_initial_slot_list_contents.push((unique_other_slot, other_value));
-            possible_initial_slot_list_contents
-        };
-
-        /*
-         * loop over all possible permutations of 'possible_initial_slot_list_contents'
-         * some examples:
-         * []
-         * [other]
-         * [other, new_slot]
-         * [new_slot, other]
-         * [dummy0, new_slot, dummy1, other] (and all permutation of this order)
-         * [other, dummy1, new_slot] (and all permutation of this order)
-         * ...
-         * [dummy0, new_slot, dummy1, other_slot, dummy2] (and all permutation of this order)
-         */
-        let mut attempts = 0;
-        // loop over each initial size of 'slot_list'
-        for initial_slot_list_len in 0..=possible_initial_slot_list_contents.len() {
-            // loop over every permutation of possible_initial_slot_list_contents within a list of len 'initial_slot_list_len'
-            for content_source_indexes in
-                (0..possible_initial_slot_list_contents.len()).permutations(initial_slot_list_len)
-            {
-                // loop over each possible parameter for 'other_slot'
-                for other_slot in [
-                    Some(new_slot),
-                    Some(unique_other_slot),
-                    Some(missing_other_slot),
-                    None,
-                ] {
-                    if other_slot.is_some()
-                        && new_slot != other_slot.unwrap()
-                        && slot_list.contains(&(new_slot, info))
-                    {
-                        // skip this permutation if 'new_slot' is already in the slot_list, but we are trying to reclaim other slot
-                        // This is an assert case as only one of new_slot and other_slot should be in the slot list
-                        continue;
-                    }
-
-                    attempts += 1;
-                    // initialize slot_list prior to call to 'InMemAccountsIndex::update_slot_list'
-                    // by inserting each possible entry at each possible position
-                    let entry = AccountMapEntry::new(
-                        content_source_indexes
-                            .iter()
-                            .map(|i| possible_initial_slot_list_contents[*i])
-                            .collect(),
-                        AccountMapEntryMeta::default(),
-                    );
-                    let mut slot_list = entry.slot_list_write_lock();
-                    let mut expected = slot_list.clone_list();
-                    let original = slot_list.clone_list();
-                    let mut reclaims = ReclaimsSlotList::new();
-
-                    InMemAccountsIndex::<u64, u64>::update_slot_list(
-                        &mut slot_list,
-                        new_slot,
-                        info,
-                        other_slot,
-                        &mut reclaims,
-                        reclaim,
-                    );
-                    let mut slot_list = slot_list.clone_list();
-
-                    // calculate expected reclaims
-                    let mut expected_reclaims = ReclaimsSlotList::new();
-                    expected.retain(|(slot, info)| {
-                        let retain = *slot > new_slot;
-                        if !retain {
-                            expected_reclaims.push((*slot, *info));
-                        }
-                        retain
-                    });
-                    expected.push((new_slot, info));
-
-                    // sort for easy comparison
-                    expected_reclaims.sort_unstable();
-                    reclaims.sort_unstable();
-                    assert_eq!(
-                        expected_reclaims, reclaims,
-                        "reclaims different. other: {other_slot:?}, {expected:?}, {slot_list:?}, \
-                         original: {original:?}"
-                    );
-                    // sort for easy comparison
-                    slot_list.sort_unstable();
-                    expected.sort_unstable();
-                    assert_eq!(
-                        slot_list, expected,
-                        "slot_list different. other: {other_slot:?}, {expected:?}, {slot_list:?}, \
-                         original: {original:?}"
-                    );
-                }
-            }
-        }
-        assert_eq!(attempts, 219202); // complicated permutations, so make sure we ran the right #
-    }
-
-    #[should_panic(expected = "slot_list has slot in slot_list but is not replacing it")]
-    #[test_case(2; "Slot to replace is in the slot list")]
-    #[test_case(3; "Slot to replace is not in the slot list")]
-    fn test_update_slot_list_new_slot_duplicate_panic(slot_to_replace: u64) {
-        let new_slot = 1; // This slot already exists in the list
-        let old_slot = 2; // This slot already exists in the list
-        let entry = AccountMapEntry::new(
-            SlotList::from_iter([(new_slot, 0u64), (old_slot, 0)]),
-            AccountMapEntryMeta::default(),
-        );
-        let mut slot_list = entry.slot_list_write_lock();
-        let mut reclaims = ReclaimsSlotList::new();
-        let new_info = 1;
-
-        // Attempt to update the slot list with a duplicate slot, which should trigger the panic
-        InMemAccountsIndex::<u64, u64>::update_slot_list(
-            &mut slot_list,
-            new_slot,
-            new_info,
-            Some(slot_to_replace),
-            &mut reclaims,
-            UpsertReclaim::IgnoreReclaims,
-        );
-    }
-
-    #[test]
     fn test_flush_guard() {
         let flushing_active = AtomicBool::new(false);
 
@@ -2172,160 +1580,84 @@ mod tests {
         assert!(!flushing_active.load(Ordering::Acquire));
     }
 
+    /// `remove_if` on an in-mem entry returns its item and removes the entry from the index
+    /// when the predicate holds, and keeps it otherwise.
     #[test]
-    fn test_remove_if_slot_list_empty_entry() {
-        let key = solana_pubkey::new_rand();
-        let unknown_key = solana_pubkey::new_rand();
-
-        let test = new_for_test::<u64>();
-
-        let mut map = test.map_internal.write().unwrap();
-
-        {
-            // item is NOT in index at all, still return true from remove_if_slot_list_empty_entry
-            // make sure not initially in index
-            let entry = map.entry(unknown_key);
-            assert_matches!(entry, Entry::Vacant(_));
-            let entry = map.entry(unknown_key);
-            assert!(test.remove_if_slot_list_empty_entry(entry));
-            // make sure still not in index
-            let entry = map.entry(unknown_key);
-            assert_matches!(entry, Entry::Vacant(_));
-        }
-
-        {
-            // add an entry with an empty slot list
-            let val = Box::new(AccountMapEntry::<u64>::empty_for_tests());
-            map.insert(key, val);
-            let entry = map.entry(key);
-            assert_matches!(entry, Entry::Occupied(_));
-            // should have removed it since it had an empty slot list
-            assert!(test.remove_if_slot_list_empty_entry(entry));
-            let entry = map.entry(key);
-            assert_matches!(entry, Entry::Vacant(_));
-            // return true - item is not in index at all now
-            assert!(test.remove_if_slot_list_empty_entry(entry));
-        }
-
-        {
-            // add an entry with a NON empty slot list - it will NOT get removed
-            let val = Box::new(AccountMapEntry::<u64>::empty_for_tests());
-            val.slot_list_write_lock().push((1, 1));
-            map.insert(key, val);
-            // does NOT remove it since it has a non-empty slot list
-            let entry = map.entry(key);
-            assert!(!test.remove_if_slot_list_empty_entry(entry));
-            let entry = map.entry(key);
-            assert_matches!(entry, Entry::Occupied(_));
-        }
-    }
-
-    /// `delete` on an in-mem entry drains every slot-list item into reclaims and removes the
-    /// entry from the index.
-    #[test]
-    fn test_delete_in_mem_entry() {
+    fn test_remove_if_in_mem_entry() {
         let index = new_for_test::<u64>();
         let pubkey = Pubkey::new_unique();
-        let mut reclaims = ReclaimsSlotList::new();
 
         for (slot, info) in [(1, 10), (2, 20)] {
             let new_value = PreAllocatedAccountMapEntry::new(slot, info, &index.storage, true);
-            index.upsert(
-                &pubkey,
-                new_value,
-                None,
-                &mut ReclaimsSlotList::new(),
-                UpsertReclaim::IgnoreReclaims,
-            );
+            index.upsert(&pubkey, new_value, &mut ReclaimsSlotList::new());
         }
 
-        index.delete(&pubkey, &mut reclaims);
+        assert_eq!(index.remove_if(&pubkey, |(slot, _)| *slot == 1), None);
+        assert!(index.map_internal.read().unwrap().contains_key(&pubkey));
 
-        assert_eq!(reclaims, vec![(1, 10), (2, 20)]);
+        // The upsert of slot 2 replaced slot 1, so only slot 2 is removed
+        assert_eq!(index.remove_if(&pubkey, |_| true), Some((2, 20)));
         assert!(!index.map_internal.read().unwrap().contains_key(&pubkey));
     }
 
-    /// `delete` on a pubkey that was never indexed reclaims nothing and does not create an
+    /// `remove_if` on a pubkey that was never indexed returns nothing and does not create an
     /// index entry.
     #[test]
-    fn test_delete_missing_pubkey() {
+    fn test_remove_if_missing_pubkey() {
         let index = new_for_test::<u64>();
         let pubkey = Pubkey::new_unique();
-        let mut reclaims = ReclaimsSlotList::new();
 
-        index.delete(&pubkey, &mut reclaims);
-
-        assert!(reclaims.is_empty());
+        assert_eq!(index.remove_if(&pubkey, |_| true), None);
         assert!(!index.map_internal.read().unwrap().contains_key(&pubkey));
     }
 
-    /// `delete` on a disk-only entry (present in the disk bucket, evicted from memory) drains
-    /// the disk slot list into reclaims and deletes the disk key, without re-inserting the
-    /// entry into the in-mem map.
+    /// `remove_if` on a disk-only entry (present in the disk bucket, evicted from memory)
+    /// returns the disk item and deletes the disk key, without re-inserting the entry into the
+    /// in-mem map.
     #[test]
-    fn test_delete_disk_only_entry() {
+    fn test_remove_if_disk_only_entry() {
         let index = new_should_write_through_for_test(None);
         let pubkey = Pubkey::new_unique();
         let slot = 1;
         let info = 10;
-        let mut reclaims = ReclaimsSlotList::new();
 
         let new_value = PreAllocatedAccountMapEntry::new(slot, info, &index.storage, true);
-        index.upsert(
-            &pubkey,
-            new_value,
-            None,
-            &mut ReclaimsSlotList::new(),
-            UpsertReclaim::IgnoreReclaims,
-        );
+        index.upsert(&pubkey, new_value, &mut ReclaimsSlotList::new());
         index.try_write_through(&pubkey);
         assert!(index.load_from_disk(&pubkey).is_some());
 
         // Evict the entry from memory so only the disk copy remains
         index.map_internal.write().unwrap().remove(&pubkey);
 
-        index.delete(&pubkey, &mut reclaims);
+        assert_eq!(index.remove_if(&pubkey, |_| false), None);
+        assert!(index.load_from_disk(&pubkey).is_some());
 
-        assert_eq!(reclaims, vec![(slot, info)]);
+        assert_eq!(index.remove_if(&pubkey, |_| true), Some((slot, info)));
         assert!(index.load_from_disk(&pubkey).is_none());
         assert!(!index.map_internal.read().unwrap().contains_key(&pubkey));
     }
 
     #[test]
     fn test_lock_and_update_slot_list() {
-        let test = AccountMapEntry::<u64>::empty_for_tests();
-        let info = 65;
+        let test = AccountMapEntry::<u64>::new((1, 65), AccountMapEntryMeta::default());
         let mut reclaims = ReclaimsSlotList::new();
-        // first upsert, should increase
-        let len = InMemAccountsIndex::<u64, u64>::lock_and_update_slot_list(
-            &test,
-            (1, info),
-            None,
-            &mut reclaims,
-            UpsertReclaim::IgnoreReclaims,
-        );
-        assert_eq!(test.slot_list_lock_read_len(), len);
-        assert_eq!(len, 1);
-        // update to different slot, should increase
-        let len = InMemAccountsIndex::<u64, u64>::lock_and_update_slot_list(
-            &test,
-            (2, info),
-            None,
-            &mut reclaims,
-            UpsertReclaim::IgnoreReclaims,
-        );
-        assert_eq!(test.slot_list_lock_read_len(), len);
-        assert_eq!(len, 2);
-        // update to same slot, should not increase
-        let len = InMemAccountsIndex::<u64, u64>::lock_and_update_slot_list(
-            &test,
-            (2, info),
-            None,
-            &mut reclaims,
-            UpsertReclaim::IgnoreReclaims,
-        );
-        assert_eq!(test.slot_list_lock_read_len(), len);
-        assert_eq!(len, 2);
+        // update to a newer slot, replaces and reclaims the older entry
+        InMemAccountsIndex::<u64, u64>::lock_and_update_slot_list(&test, (2, 66), &mut reclaims);
+        assert_eq!(*test.read_item(), (2, 66));
+        assert_eq!(reclaims, [(1, 65)]);
+        // update to the same slot, replaces and reclaims too
+        InMemAccountsIndex::<u64, u64>::lock_and_update_slot_list(&test, (2, 67), &mut reclaims);
+        assert_eq!(*test.read_item(), (2, 67));
+        assert_eq!(reclaims, [(1, 65), (2, 66)]);
+        assert!(test.dirty());
+    }
+
+    #[test]
+    #[should_panic(expected = "slot 1 would replace newer slot 2 in the index")]
+    fn test_lock_and_update_slot_list_older_slot_panics() {
+        let test = AccountMapEntry::<u64>::new((2, 0), AccountMapEntryMeta::default());
+        let mut reclaims = ReclaimsSlotList::new();
+        InMemAccountsIndex::<u64, u64>::lock_and_update_slot_list(&test, (1, 0), &mut reclaims);
     }
 
     #[test_case(Some(10000);  "with pre-allocation 10000")]
@@ -2462,33 +1794,6 @@ mod tests {
         );
     }
 
-    /// `slot_list_mut` write-through fires only for `slot_list.len() == 1` entries.
-    #[test_case(SlotList::from([(1, 0)]), true ; "writes_through")]
-    #[test_case(SlotList::from(vec![(1, 10), (2, 20)]), false ; "multi_slot")]
-    fn test_slot_list_mut_write_through(slot_list: SlotList<u64>, expect_write_through: bool) {
-        let index = new_should_write_through_for_test(None);
-        let pubkey = solana_pubkey::new_rand();
-        let entry = Box::new(AccountMapEntry::new(
-            slot_list,
-            AccountMapEntryMeta::new_dirty(&index.storage, false),
-        ));
-        index.map_internal.write().unwrap().insert(pubkey, entry);
-        index.slot_list_mut(&pubkey, |slot_list| {
-            slot_list[0].1 = 2;
-        });
-
-        index.get_only_in_mem(&pubkey, false, |entry| {
-            let entry = entry.expect("entry should be in memory");
-            assert_eq!(!entry.dirty(), expect_write_through);
-        });
-
-        // Verify whether entry was flushed to disk or not
-        assert_eq!(
-            index.load_from_disk(&pubkey).is_some(),
-            expect_write_through
-        );
-    }
-
     /// `upsert` then `try_write_through` clears the dirty flag.
     #[test]
     fn test_try_write_through_clears_dirty() {
@@ -2500,13 +1805,7 @@ mod tests {
         assert!(index.load_from_disk(&pubkey).is_none(), "not on disk yet");
 
         let new_value = PreAllocatedAccountMapEntry::new(slot, info, &index.storage, true);
-        index.upsert(
-            &pubkey,
-            new_value,
-            None,
-            &mut ReclaimsSlotList::new(),
-            UpsertReclaim::IgnoreReclaims,
-        );
+        index.upsert(&pubkey, new_value, &mut ReclaimsSlotList::new());
         index.try_write_through(&pubkey);
 
         index.get_only_in_mem(&pubkey, false, |entry| {
@@ -2518,64 +1817,6 @@ mod tests {
             .load_from_disk(&pubkey)
             .expect("upsert should have written entry to disk");
         assert_eq!(slot_list, SlotList::from([(slot, info)]));
-    }
-
-    /// `try_write_through` must leave a multi-slot entry alone: if the pubkey still has more
-    /// than one slot-list entry, persisting just one of them to disk would let a later eviction
-    /// drop the fresher in-mem entry in favor of an incomplete disk entry. The entry must stay
-    /// dirty and nothing must be written to disk.
-    #[test]
-    fn test_try_write_through_skips_multi_slot_entry() {
-        let index = new_should_write_through_for_test(None);
-        let pubkey = solana_pubkey::new_rand();
-        let info = 10;
-
-        assert!(index.load_from_disk(&pubkey).is_none(), "not on disk yet");
-
-        // Upsert the same pubkey at two different (uncached) slots so its slot list has two entries
-        for slot in [1, 2] {
-            let new_value = PreAllocatedAccountMapEntry::new(slot, info, &index.storage, true);
-            index.upsert(
-                &pubkey,
-                new_value,
-                None,
-                &mut ReclaimsSlotList::new(),
-                UpsertReclaim::IgnoreReclaims,
-            );
-        }
-        index.get_only_in_mem(&pubkey, false, |entry| {
-            let entry = entry.expect("entry should be in memory");
-            assert_eq!(
-                entry.slot_list_read_lock().len(),
-                2,
-                "two-version slot list"
-            );
-            assert!(entry.dirty(), "dirty before write-through attempt");
-        });
-
-        let immediate_writes_before = index
-            .stats()
-            .flush_entries_updated_on_disk_immediate
-            .load(Ordering::Relaxed);
-
-        index.try_write_through(&pubkey);
-
-        index.get_only_in_mem(&pubkey, false, |entry| {
-            let entry = entry.expect("entry should still be in memory");
-            assert!(entry.dirty(), "multi-version entry must stay dirty");
-        });
-        assert!(
-            index.load_from_disk(&pubkey).is_none(),
-            "multi-version entry must not be written through to disk"
-        );
-        assert_eq!(
-            index
-                .stats()
-                .flush_entries_updated_on_disk_immediate
-                .load(Ordering::Relaxed),
-            immediate_writes_before,
-            "no immediate disk write should have fired"
-        );
     }
 
     /// When the bin exceeds the threshold and a new pubkey is inserted in `should_write_through`
@@ -2591,13 +1832,7 @@ mod tests {
         let initial_pubkeys: Vec<_> = (0..3).map(|_| solana_pubkey::new_rand()).collect();
         for pubkey in &initial_pubkeys {
             let new_value = PreAllocatedAccountMapEntry::new(slot, info, &index.storage, true);
-            index.upsert(
-                pubkey,
-                new_value,
-                None,
-                &mut ReclaimsSlotList::new(),
-                UpsertReclaim::IgnoreReclaims,
-            );
+            index.upsert(pubkey, new_value, &mut ReclaimsSlotList::new());
             index.try_write_through(pubkey);
         }
         assert_eq!(index.map_internal.read().unwrap().len(), 3);
@@ -2617,13 +1852,7 @@ mod tests {
         // Insert a 4th new pubkey, this should lead to eviction
         let new_pubkey = solana_pubkey::new_rand();
         let new_value = PreAllocatedAccountMapEntry::new(slot, info + 1, &index.storage, true);
-        index.upsert(
-            &new_pubkey,
-            new_value,
-            None,
-            &mut ReclaimsSlotList::new(),
-            UpsertReclaim::IgnoreReclaims,
-        );
+        index.upsert(&new_pubkey, new_value, &mut ReclaimsSlotList::new());
 
         // Inline eviction removes one entry before inserting the new one, leaving the bin count at 3
         assert_eq!(index.map_internal.read().unwrap().len(), 3);
@@ -2679,7 +1908,7 @@ mod tests {
         for _ in 0..56 {
             let pubkey = solana_pubkey::new_rand();
             let entry = Box::new(AccountMapEntry::new(
-                SlotList::from([(0, 0)]),
+                (0, 0),
                 AccountMapEntryMeta::new_dirty(&index.storage, true),
             ));
             index.map_internal.write().unwrap().insert(pubkey, entry);
@@ -2715,7 +1944,7 @@ mod tests {
         for _ in 0..60 {
             let pubkey = solana_pubkey::new_rand();
             let entry = Box::new(AccountMapEntry::new(
-                SlotList::from([(0, 0)]),
+                (0, 0),
                 AccountMapEntryMeta::new_dirty(&index.storage, true),
             ));
             index.map_internal.write().unwrap().insert(pubkey, entry);
@@ -2736,7 +1965,7 @@ mod tests {
         for _ in 0..4 {
             let pubkey = solana_pubkey::new_rand();
             let entry = Box::new(AccountMapEntry::new(
-                SlotList::from([(0, 0)]),
+                (0, 0),
                 AccountMapEntryMeta::new_dirty(&index.storage, true),
             ));
             index.map_internal.write().unwrap().insert(pubkey, entry);
@@ -2769,7 +1998,7 @@ mod tests {
             let mut map = index.map_internal.write().unwrap();
             for pubkey in &pubkeys {
                 let entry = Box::new(AccountMapEntry::new(
-                    SlotList::from([(0, 42)]),
+                    (0, 42),
                     AccountMapEntryMeta::new_dirty(&index.storage, true),
                 ));
                 map.insert(*pubkey, entry);

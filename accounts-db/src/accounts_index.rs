@@ -15,8 +15,7 @@ use {
         pubkey_bins::{PubkeyBinCalculator, PubkeyBinCalculatorBuilder},
     },
     account_map_entry::{
-        AccountMapEntry, LockedSlotListItem, PreAllocatedAccountMapEntry, SlotListReadGuard,
-        SlotListWriteGuard,
+        AccountMapEntry, ItemReadGuard, LockedSlotListItem, PreAllocatedAccountMapEntry,
     },
     accounts_index_storage::AccountsIndexStorage,
     bucket_map_holder::Age,
@@ -35,7 +34,7 @@ use {
         path::PathBuf,
         sync::{
             Arc,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
+            atomic::AtomicBool,
         },
     },
 };
@@ -69,8 +68,6 @@ pub const ACCOUNTS_INDEX_CONFIG_FOR_BENCHMARKS: AccountsIndexConfig = AccountsIn
 };
 pub type SlotList<T> = SmallVec<[SlotListItem<T>; 1]>;
 pub type ReclaimsSlotList<T> = Vec<SlotListItem<T>>;
-/// Reclaimed slot-list items, each with the slot of the newest surviving entry for that account
-pub type ReclaimsWithNewestSlot<T> = Vec<(SlotListItem<T>, Slot)>;
 pub type SlotListItem<T> = (Slot, T);
 
 /// values returned from `insert_new_if_missing_into_primary_index()`
@@ -109,15 +106,6 @@ pub enum ScanFilter {
     OnlyAbnormalTest,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// how accounts index 'upsert' should handle reclaims
-pub enum UpsertReclaim {
-    /// overwrite existing data in the same slot and do not return in 'reclaims'
-    IgnoreReclaims,
-    /// Reclaim all older versions of the account from the index and return
-    /// in the 'reclaims'
-    ReclaimOldSlots,
-}
 pub trait IndexValue: 'static + IsZeroLamport + DiskIndexValue {}
 
 pub trait DiskIndexValue:
@@ -181,7 +169,6 @@ pub struct AccountsIndex<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> {
     pub bin_calculator: PubkeyBinCalculator,
     storage: AccountsIndexStorage<T, U>,
 
-    pub purge_older_root_entries_one_slot_list: AtomicUsize,
 }
 
 impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
@@ -193,7 +180,6 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
         let (account_maps, bin_calculator, storage) = Self::allocate_accounts_index(config, exit);
         info!("AccountsIndex bin calculator: {bin_calculator:?}");
         Self {
-            purge_older_root_entries_one_slot_list: AtomicUsize::default(),
             account_maps,
             bin_calculator,
             storage,
@@ -247,7 +233,7 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
         self.get_bin(pubkey).get_internal_inner(pubkey, callback)
     }
 
-    /// Calls `f` under `pubkey`'s slot list lock if `slot` is its newest version
+    /// Calls `f` under `pubkey`'s item lock if `slot` is its newest version
     pub(crate) fn if_newest_and_then<R>(
         &self,
         pubkey: &Pubkey,
@@ -256,10 +242,8 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
     ) -> Option<R> {
         self.get_and_then(pubkey, |entry| {
             let result = entry.and_then(|entry| {
-                let slot_list = entry.slot_list_read_lock();
-                self.latest_slot(None, &slot_list, None)
-                    .is_some_and(|newest| slot_list[newest].0 == slot)
-                    .then(f)
+                let item = entry.read_item();
+                (item.0 == slot).then(f)
             });
             (false, result)
         })
@@ -292,9 +276,8 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
         max_root: Option<Slot>,
         callback: impl FnOnce(LockedSlotListItem<'_, T>) -> R,
     ) -> Option<R> {
-        let slot_list = entry.slot_list_read_lock();
-        self.latest_slot(ancestors, &slot_list, max_root)
-            .map(|found_index| callback(slot_list.locked_item(found_index)))
+        let item = entry.read_item();
+        Self::is_visible(item.0, ancestors, max_root).then(|| callback(item.locked_item()))
     }
 
     /// Is `pubkey` in the index?
@@ -308,13 +291,6 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
     fn contains_with(&self, pubkey: &Pubkey, ancestors: &Ancestors) -> bool {
         self.get_with_and_then(pubkey, ancestors, false, |_| ())
             .is_some()
-    }
-
-    /// Remove keys from the account index if the key's slot list is empty.
-    pub fn handle_dead_keys(&self, dead_keys: &[Pubkey]) {
-        for key in dead_keys {
-            self.get_bin(key).remove_if_slot_list_empty(*key);
-        }
     }
 
     /// call func with every pubkey and index visible from a given set of ancestors.
@@ -331,12 +307,10 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
         for pubkeys in self.iter() {
             for pubkey in pubkeys {
                 self.get_and_then(&pubkey, |entry| {
-                    if let Some(list) = entry {
-                        let list_r = &list.slot_list_read_lock();
-                        if let Some(index) =
-                            self.latest_slot(Some(ancestors), list_r, Some(max_root))
-                        {
-                            func(&pubkey, list_r.locked_item(index));
+                    if let Some(entry) = entry {
+                        let item = entry.read_item();
+                        if Self::is_visible(item.0, Some(ancestors), Some(max_root)) {
+                            func(&pubkey, item.locked_item());
                         }
                     }
                     let add_to_in_mem_cache = false;
@@ -349,70 +323,28 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
         }
     }
 
-    /// Removes `slots_to_purge` from the slot list of `pubkey`, pushing removed entries into
-    /// `reclaims`.
-    ///
-    /// returns true if, after this fn call:
-    /// accounts index entry for `pubkey` has an empty slot list
-    /// or `pubkey` does not exist in accounts index
+    /// Removes `pubkey` from the index if its version is in `slots_to_purge`, pushing the
+    /// removed version into `reclaims`.
     pub(crate) fn purge_exact(
         &self,
         pubkey: &Pubkey,
         slots_to_purge: impl for<'a> Contains<'a, Slot>,
         reclaims: &mut ReclaimsSlotList<T>,
-    ) -> bool {
-        let map = self.get_bin(pubkey);
-        map.slot_list_mut(pubkey, |slot_list| {
-            let count = slot_list.retain_and_count(|(slot, item)| {
-                let should_purge = slots_to_purge.contains(slot);
-                if should_purge {
-                    reclaims.push((*slot, *item));
-                    false
-                } else {
-                    true
-                }
-            });
-            count == 0
-        })
-        .unwrap_or(true)
+    ) {
+        let removed = self
+            .get_bin(pubkey)
+            .remove_if(pubkey, |(slot, _)| slots_to_purge.contains(slot));
+        reclaims.extend(removed);
     }
 
-    // Given a SlotList `L`, a list of ancestors and a maximum slot, find the latest element
-    // in `L`, where the slot `S` is an ancestor or root, and if `S` is a root, then `S <= max_root`
-    pub(crate) fn latest_slot(
-        &self,
+    /// Is a version at `slot` visible: is `slot` in `ancestors`, or a root at most `max_root`?
+    pub(crate) fn is_visible(
+        slot: Slot,
         ancestors: Option<&Ancestors>,
-        slot_list: &[SlotListItem<T>],
-        max_root_inclusive: Option<Slot>,
-    ) -> Option<usize> {
-        let mut current_max = 0;
-        let mut rv = None;
-        if let Some(ancestors) = ancestors
-            && !ancestors.is_empty()
-        {
-            for (i, (slot, _t)) in slot_list.iter().rev().enumerate() {
-                if (rv.is_none() || *slot > current_max) && ancestors.contains_key(slot) {
-                    rv = Some(i);
-                    current_max = *slot;
-                }
-            }
-        }
-
-        // If we found an ancestor, then we can return early without checking the roots
-        // If there is a root that is newer than the newest ancestor but not an ancestor
-        // then the root is from a different fork and should not be returned
-        if let Some(rv) = rv {
-            return Some(slot_list.len() - 1 - rv);
-        }
-
-        let max_root_inclusive = max_root_inclusive.unwrap_or(Slot::MAX);
-
-        slot_list
-            .iter()
-            .enumerate()
-            .filter(|(_, (slot, _t))| *slot <= max_root_inclusive)
-            .max_by_key(|(_, (slot, _t))| *slot)
-            .map(|(index, _)| index)
+        max_root: Option<Slot>,
+    ) -> bool {
+        ancestors.is_some_and(|ancestors| ancestors.contains_key(&slot))
+            || slot <= max_root.unwrap_or(Slot::MAX)
     }
 
     pub(crate) fn stats(&self) -> &Stats {
@@ -448,10 +380,10 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
     ///
     /// The `callback` fn takes in 2 arguments:
     ///   - the first an immutable ref of the pubkey,
-    ///   - the second an option of the SlotList
+    ///   - the second an option of the item
     pub(crate) fn scan<'a, F, I>(&self, pubkeys: I, mut callback: F, filter: ScanFilter)
     where
-        F: FnMut(&'a Pubkey, Option<&SlotListReadGuard<'_, T>>),
+        F: FnMut(&'a Pubkey, Option<&ItemReadGuard<'_, T>>),
         I: Iterator<Item = &'a Pubkey>,
     {
         let mut lock = None;
@@ -466,8 +398,8 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
 
             let mut internal_callback = |entry: Option<&AccountMapEntry<T>>| {
                 if let Some(locked_entry) = entry {
-                    let slot_list = locked_entry.slot_list_read_lock();
-                    callback(pubkey, Some(&slot_list));
+                    let item = locked_entry.read_item();
+                    callback(pubkey, Some(&item));
                 } else {
                     callback(pubkey, None);
                 }
@@ -487,10 +419,7 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
                         lock.as_ref()
                             .unwrap()
                             .get_only_in_mem(pubkey, false, |mut entry| {
-                                if matches!(filter, ScanFilter::OnlyAbnormalTest)
-                                    && let Some(local_entry) = entry
-                                    && local_entry.slot_list_lock_read_len() == 1
-                                {
+                                if matches!(filter, ScanFilter::OnlyAbnormalTest) {
                                     // Account was found in memory, but is a single slot account.
                                     // For testing purposes, return None as this can be treated like
                                     // a normal account that was flushed to storage.
@@ -502,8 +431,6 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
                     if !found && matches!(filter, ScanFilter::OnlyAbnormalWithVerify) {
                         lock.as_ref().unwrap().get_internal_inner(pubkey, |entry| {
                             assert!(entry.is_some(), "{pubkey}, entry: {entry:?}");
-                            let entry = entry.unwrap();
-                            assert_eq!(entry.slot_list_lock_read_len(), 1, "{pubkey}");
                             (false, ())
                         });
                     }
@@ -521,7 +448,7 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
     }
 
     /// Write through to disk the in-mem entries for `pubkeys`. Each entry is only persisted if it
-    /// is dirty and `slot_list.len() == 1`. Persisting an entry clears its dirty flag so it
+    /// is dirty. Persisting an entry clears its dirty flag so it
     /// becomes eligible for eviction. No-op when disk index is disabled.
     pub fn write_through_pubkeys(&self, pubkeys: Vec<Pubkey>) {
         if !self.storage.storage.should_write_through() {
@@ -617,12 +544,15 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
             let new_entry = PreAllocatedAccountMapEntry::new(slot, account_info, storage, false);
             match r_account_maps.insert_new_entry_if_missing_with_lock(pubkey, new_entry) {
                 InsertNewEntryResults::DidNotExist => info.num_did_not_exist += 1,
-                InsertNewEntryResults::Existed { other_slot, .. } => {
-                    let duplicates = other_slot
-                        .map(|other_slot| (other_slot, pubkey))
-                        .into_iter()
-                        .chain([(slot, pubkey)]);
-                    r_account_maps.startup_update_duplicates_from_in_memory_only(duplicates);
+                InsertNewEntryResults::Existed {
+                    displaced: (displaced_slot, displaced_info),
+                    ..
+                } => {
+                    r_account_maps.startup_add_displaced_from_in_memory_only((
+                        displaced_slot,
+                        pubkey,
+                        displaced_info,
+                    ));
                     info.num_existed_in_mem += 1;
                 }
             }
@@ -631,10 +561,12 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
         info
     }
 
+    /// Resolves the duplicates found at startup, keeping the newest version of each pubkey, and
+    /// calls `f` with each bin's displaced versions.
     /// use Vec<> because the internal vecs are already allocated per bin
     pub(crate) fn populate_and_retrieve_duplicate_keys_from_startup(
         &self,
-        f: impl Fn(Vec<(Slot, Pubkey)>) + Sync + Send,
+        f: impl Fn(Vec<(Slot, Pubkey, T)>) + Sync + Send,
     ) {
         (0..self.bins())
             .into_par_iter()
@@ -643,7 +575,7 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
                 if self.storage.storage.is_disk_index_enabled() {
                     r_account_maps.populate_and_retrieve_duplicate_keys_from_startup()
                 } else {
-                    r_account_maps.startup_take_duplicates_from_in_memory_only()
+                    r_account_maps.startup_take_displaced_from_in_memory_only()
                 }
             })
             .for_each(f);
@@ -651,15 +583,13 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
 
     /// Updates the primary index for `pubkey` at `new_slot` with `account_info`.
     ///
-    /// On return, the previous account info may be returned in `reclaims` depending on `reclaim`.
+    /// On return, the version it replaced, if any, is in `reclaims`.
     pub fn upsert(
         &self,
         new_slot: Slot,
-        old_slot: Slot,
         pubkey: &Pubkey,
         account_info: T,
         reclaims: &mut ReclaimsSlotList<T>,
-        reclaim: UpsertReclaim,
     ) {
         // vast majority of updates are to item already in accounts index, so store as raw to avoid unnecessary allocations
         let store_raw = true;
@@ -670,7 +600,7 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
             store_raw,
         );
         let map = self.get_bin(pubkey);
-        map.upsert(pubkey, new_item, Some(old_slot), reclaims, reclaim);
+        map.upsert(pubkey, new_item, reclaims);
     }
 
     /// Replaces the slot list entry at `old_slot` with `(new_slot, account_info)` for `pubkey`.
@@ -685,11 +615,9 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
         map.replace(pubkey, (new_slot, account_info), old_slot);
     }
 
-    /// Removes the pubkey from the index
-    /// Populate reclaims with any entries previously in the slot list
+    /// Removes the pubkey from the index, pushing its version into `reclaims`
     pub fn delete(&self, pubkey: &Pubkey, reclaims: &mut ReclaimsSlotList<T>) {
-        let map = self.get_bin(pubkey);
-        map.delete(pubkey, reclaims);
+        reclaims.extend(self.get_bin(pubkey).remove_if(pubkey, |_| true));
     }
 
     /// Length of `pubkey`'s slot list, 0 if the pubkey is not in the index
@@ -699,86 +627,15 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
         map.get_internal_inner(pubkey, |entry| {
             (
                 false,
-                entry
-                    .map(|entry| entry.slot_list_lock_read_len())
-                    .unwrap_or_default(),
+                usize::from(entry.is_some()),
             )
         })
     }
 
-    /// Reclaims every entry older than the newest entry at or below the clean root.
-    /// Each reclaim carries the slot of that newest entry.
-    /// Returns true if the slot list was completely purged (is empty at the end).
-    fn purge_older_root_entries(
-        &self,
-        slot_list: &mut SlotListWriteGuard<T>,
-        reclaims: &mut ReclaimsWithNewestSlot<T>,
-        max_clean_root_inclusive: Slot,
-    ) -> bool {
-        if slot_list.len() <= 1 {
-            self.purge_older_root_entries_one_slot_list
-                .fetch_add(1, Ordering::Relaxed);
-        }
-        // Find the newest slot at or below the clean root, then reclaim every slot older than it.
-        let newest_slot = slot_list
-            .iter()
-            .map(|(slot, _)| *slot)
-            .filter(|slot| slot <= &max_clean_root_inclusive)
-            .max()
-            .unwrap_or_default();
-
-        slot_list.retain_and_count(|(slot, value)| {
-            let should_purge = *slot < newest_slot;
-            if should_purge {
-                reclaims.push(((*slot, *value), newest_slot));
-            }
-            !should_purge
-        }) == 0
-    }
-
-    /// Remove all older rooted entries for `pubkey` from the accounts index, pushing each
-    /// removed entry into `reclaims`.
-    /// Return true if this call removed the pubkey's entry from the accounts index.
-    #[must_use]
-    pub fn clean_rooted_entries(
-        &self,
-        pubkey: &Pubkey,
-        reclaims: &mut ReclaimsWithNewestSlot<T>,
-        max_clean_root_inclusive: Slot,
-    ) -> bool {
-        let map = self.get_bin(pubkey);
-        // `None` means the pubkey is not in the index; nothing was removed.
-        map.slot_list_mut(pubkey, |slot_list| {
-            self.purge_older_root_entries(slot_list, reclaims, max_clean_root_inclusive);
-
-            // If only a zero lamport single ref account remains, then reclaim it. It will be converted
-            // into a tombstone
-            if let &[(slot, account_info)] = &**slot_list
-                && account_info.is_zero_lamport()
-            {
-                reclaims.push(((slot, account_info), slot));
-                slot_list.clear();
-            }
-            slot_list.is_empty()
-        })
-        .unwrap_or(false)
-            && map.remove_if_slot_list_empty(*pubkey)
-    }
-
-    /// Cleans all older rooted entries for each pubkey in the accounts index.
-    /// All pubkeys must be from a single bin
-    pub fn clean_rooted_entries_by_bin(&self, pubkeys_by_bin: &[Pubkey]) -> ReclaimsSlotList<T> {
-        let mut reclaims = ReclaimsSlotList::new();
-
-        let map = match pubkeys_by_bin.first() {
-            Some(pubkey) => self.get_bin(pubkey),
-            None => return reclaims, // no pubkeys to process, return
-        };
-
-        for pubkey in pubkeys_by_bin {
-            map.clean_slot_list_on_startup(pubkey, &mut reclaims);
-        }
-        reclaims
+    /// Removes `pubkey` from the index if its version is zero-lamport, returning that version
+    pub fn remove_if_zero_lamport(&self, pubkey: &Pubkey) -> Option<SlotListItem<T>> {
+        self.get_bin(pubkey)
+            .remove_if(pubkey, |(_, info)| info.is_zero_lamport())
     }
 }
 
@@ -797,7 +654,6 @@ pub(crate) enum Startup {
 mod tests {
     use {
         super::{bucket_map_holder::BucketMapHolder, *},
-        crate::accounts_index::account_map_entry::AccountMapEntryMeta,
         std::collections::HashSet,
         test_case::test_matrix,
     };
@@ -815,7 +671,6 @@ mod tests {
         assert_eq!(num, 0);
     }
 
-    const UPSERT_RECLAIM_TEST_DEFAULT: UpsertReclaim = UpsertReclaim::ReclaimOldSlots;
 
     #[test]
     fn test_in_memory_index_without_flusher() {
@@ -823,7 +678,7 @@ mod tests {
         assert_eq!(index.storage.storage.threads, 0);
         let key = Pubkey::new_unique();
         let mut reclaims = ReclaimsSlotList::new();
-        index.upsert(0, 0, &key, true, &mut reclaims, UPSERT_RECLAIM_TEST_DEFAULT);
+        index.upsert(0, &key, true, &mut reclaims);
         assert!(index.contains_with(&key, &Ancestors::default()));
     }
 
@@ -843,7 +698,7 @@ mod tests {
         let key = solana_pubkey::new_rand();
         let index = AccountsIndex::<bool, bool>::default_for_tests();
         let mut gc = ReclaimsSlotList::new();
-        index.upsert(0, 0, &key, true, &mut gc, UPSERT_RECLAIM_TEST_DEFAULT);
+        index.upsert(0, &key, true, &mut gc);
         assert!(gc.is_empty());
 
         let ancestors = Ancestors::default();
@@ -946,112 +801,6 @@ mod tests {
     }
 
     #[test]
-    fn test_clean_rooted_entries_by_bin_empty() {
-        let index: AccountsIndex<bool, bool> = AccountsIndex::<bool, bool>::default_for_tests();
-        let pubkeys_by_bin: Vec<Pubkey> = vec![];
-
-        let reclaims = index.clean_rooted_entries_by_bin(&pubkeys_by_bin);
-
-        assert!(reclaims.is_empty());
-    }
-
-    #[test]
-    fn test_clean_rooted_entries_by_bin_single_entry() {
-        let index = AccountsIndex::<bool, bool>::default_for_tests();
-        let pubkey = solana_pubkey::new_rand();
-        let slot = 0;
-        let account_info = true;
-
-        let mut gc = ReclaimsSlotList::new();
-        index.upsert(
-            slot,
-            slot,
-            &pubkey,
-            account_info,
-            &mut gc,
-            UPSERT_RECLAIM_TEST_DEFAULT,
-        );
-
-        assert!(gc.is_empty());
-
-        let reclaims = index.clean_rooted_entries_by_bin(&[pubkey]);
-
-        assert_eq!(reclaims.len(), 0);
-    }
-
-    #[test]
-    fn test_clean_rooted_entries_by_bin_with_reclaim() {
-        let index = AccountsIndex::<u64, u64>::default_for_tests();
-        let pubkey = solana_pubkey::new_rand();
-        let slot1 = 0;
-        let slot2 = 1;
-        let account_info1 = 0;
-        let account_info2 = 1;
-
-        let mut gc = ReclaimsSlotList::new();
-        for (slot, account_info) in [(slot1, account_info1), (slot2, account_info2)] {
-            index.upsert(
-                slot,
-                slot,
-                &pubkey,
-                account_info,
-                &mut gc,
-                UpsertReclaim::IgnoreReclaims,
-            );
-        }
-
-        assert!(gc.is_empty());
-
-        let reclaims = index.clean_rooted_entries_by_bin(&[pubkey]);
-        assert_eq!(reclaims, ReclaimsSlotList::from([(slot1, account_info1)]));
-    }
-
-    #[test]
-    fn test_clean_rooted_entries_by_bin_multiple_pubkeys() {
-        let index: AccountsIndex<bool, bool> = AccountsIndex::<bool, bool>::default_for_tests();
-        let bin_index = 0;
-        let mut pubkeys = Vec::new();
-        let mut expected_reclaims = ReclaimsSlotList::new();
-        let mut gc = ReclaimsSlotList::new();
-
-        while pubkeys.len() < 10 {
-            let new_pubkey = solana_pubkey::new_rand();
-
-            // Ensure the pubkey is in the desired bin
-            if index.bin_calculator.bin_from_pubkey(&new_pubkey) == bin_index {
-                pubkeys.push(new_pubkey);
-            }
-        }
-
-        for (i, pubkey) in pubkeys.iter().enumerate() {
-            let num_inserts: u64 = i as u64 % 4 + 1;
-
-            for slot in 0..num_inserts {
-                if slot > 0 {
-                    expected_reclaims.push((slot - 1, true));
-                }
-                index.upsert(
-                    slot,
-                    slot,
-                    pubkey,
-                    true,
-                    &mut gc,
-                    UpsertReclaim::IgnoreReclaims,
-                );
-            }
-        }
-
-        assert!(gc.is_empty());
-
-        let mut reclaims = index.clean_rooted_entries_by_bin(&pubkeys);
-        reclaims.sort_unstable();
-        expected_reclaims.sort_unstable();
-
-        assert!(!reclaims.is_empty());
-        assert_eq!(reclaims, expected_reclaims);
-    }
-
-    #[test]
     fn test_new_entry() {
         for store_raw in [false, true] {
             for to_raw_first in [false, true] {
@@ -1068,11 +817,7 @@ mod tests {
                     to_raw_first,
                 )
                 .into_account_map_entry(&index.storage.storage);
-                assert_eq!(new_entry.slot_list_lock_read_len(), 1);
-                assert_eq!(
-                    new_entry.slot_list_read_lock().to_vec(),
-                    vec![(slot, account_info)]
-                );
+                assert_eq!(*new_entry.read_item(), (slot, account_info));
             }
         }
     }
@@ -1095,10 +840,7 @@ mod tests {
 
         for (i, key) in [key0, key1].iter().enumerate() {
             index.get_and_then(key, |entry| {
-                assert_eq!(
-                    entry.unwrap().slot_list_read_lock().as_ref(),
-                    &[(slot0, account_infos[i])],
-                );
+                assert_eq!(*entry.unwrap().read_item(), (slot0, account_infos[i]));
                 (false, ())
             });
         }
@@ -1106,7 +848,7 @@ mod tests {
 
     fn test_new_entry_code_paths_helper<T: IndexValue>(
         account_infos: [T; 2],
-        upsert_method: Option<UpsertReclaim>,
+        use_upsert: bool,
         use_disk: bool,
     ) {
         let slot0 = 0;
@@ -1122,12 +864,12 @@ mod tests {
         let index = AccountsIndex::<T, T>::new(&config, Arc::default());
         let mut gc = ReclaimsSlotList::new();
 
-        match upsert_method {
-            Some(upsert_method) => {
+        match use_upsert {
+            true => {
                 // insert first entry for pubkey. This will use new_entry_after_update and not call update.
-                index.upsert(slot0, slot0, &key, account_infos[0], &mut gc, upsert_method);
+                index.upsert(slot0, &key, account_infos[0], &mut gc);
             }
-            None => {
+            false => {
                 let mut items = vec![(key, account_infos[0])];
                 index.set_startup(Startup::Startup);
                 let expected_len = items.len();
@@ -1141,8 +883,8 @@ mod tests {
         // verify the added entry matches expected
         index.get_and_then(&key, |entry| {
             let entry = entry.unwrap();
-            let slot_list = entry.slot_list_read_lock();
-            assert_eq!(slot_list.as_ref(), &[(slot0, account_infos[0])]);
+            let item = *entry.read_item();
+            assert_eq!(item, (slot0, account_infos[0]));
             let new_entry = PreAllocatedAccountMapEntry::new(
                 slot0,
                 account_infos[0],
@@ -1150,16 +892,16 @@ mod tests {
                 false,
             )
             .into_account_map_entry(&index.storage.storage);
-            assert_eq!(slot_list.as_ref(), new_entry.slot_list_read_lock().as_ref(),);
+            assert_eq!(item, *new_entry.read_item());
             (false, ())
         });
 
-        match upsert_method {
-            Some(upsert_method) => {
+        match use_upsert {
+            true => {
                 // insert second entry for pubkey. This will use update and NOT use new_entry_after_update.
-                index.upsert(slot1, slot1, &key, account_infos[1], &mut gc, upsert_method);
+                index.upsert(slot1, &key, account_infos[1], &mut gc);
             }
-            None => {
+            false => {
                 // this has the effect of aging out everything in the in-mem cache
                 for _ in 0..5 {
                     index.set_startup(Startup::Startup);
@@ -1175,10 +917,8 @@ mod tests {
             }
         }
 
-        // There should be reclaims if entries are uncached and old slots are being reclaimed
-        let should_have_reclaims = upsert_method == Some(UpsertReclaim::ReclaimOldSlots);
-
-        if should_have_reclaims {
+        // Upsert reclaims the version it replaces
+        if use_upsert {
             assert!(!gc.is_empty());
             assert_eq!(gc.len(), 1);
             assert_eq!(gc[0], (slot0, account_infos[0]));
@@ -1190,17 +930,11 @@ mod tests {
 
         let last_item = index.get_and_then(&key, |entry| {
             let entry = entry.unwrap();
-            let slot_list = entry.slot_list_read_lock();
+            let item = *entry.read_item();
 
-            if should_have_reclaims {
-                assert_eq!(slot_list.as_ref(), &[(slot1, account_infos[1])],);
-            } else {
-                assert_eq!(
-                    slot_list.as_ref(),
-                    &[(slot0, account_infos[0]), (slot1, account_infos[1])],
-                );
-            }
-            (false, *slot_list.last().unwrap())
+            // Both upserting and startup insertion keep only the newest version
+            assert_eq!(item, (slot1, account_infos[1]));
+            (false, item)
         });
 
         let new_entry = PreAllocatedAccountMapEntry::new(
@@ -1210,58 +944,12 @@ mod tests {
             false,
         );
 
-        assert_eq!(last_item, new_entry.into());
+        assert_eq!(last_item, SlotListItem::from(new_entry));
     }
 
-    #[test_matrix(
-        [false, true],
-        [None, Some(UpsertReclaim::ReclaimOldSlots)]
-    )]
-    fn test_new_entry_and_update_code_paths(use_disk: bool, upsert_method: Option<UpsertReclaim>) {
-        test_new_entry_code_paths_helper([1, 2], upsert_method, use_disk);
-    }
-
-    #[test]
-    fn test_insert_ignore_reclaims() {
-        {
-            // non-cached
-            let key = solana_pubkey::new_rand();
-            let index = AccountsIndex::<u64, u64>::default_for_tests();
-            let mut reclaims = ReclaimsSlotList::new();
-            let slot = 0;
-            let value = 1;
-            index.upsert(
-                slot,
-                slot,
-                &key,
-                value,
-                &mut reclaims,
-                UpsertReclaim::ReclaimOldSlots,
-            );
-            assert!(reclaims.is_empty());
-            index.upsert(
-                slot,
-                slot,
-                &key,
-                value,
-                &mut reclaims,
-                UpsertReclaim::ReclaimOldSlots,
-            );
-            // reclaimed
-            assert!(!reclaims.is_empty());
-            reclaims.clear();
-            index.upsert(
-                slot,
-                slot,
-                &key,
-                value,
-                &mut reclaims,
-                // since IgnoreReclaims, we should expect reclaims to be empty
-                UpsertReclaim::IgnoreReclaims,
-            );
-            // reclaims is ignored
-            assert!(reclaims.is_empty());
-        }
+    #[test_matrix([false, true], [false, true])]
+    fn test_new_entry_and_update_code_paths(use_disk: bool, use_upsert: bool) {
+        test_new_entry_code_paths_helper([1, 2], use_upsert, use_disk);
     }
 
     #[test]
@@ -1269,7 +957,7 @@ mod tests {
         let key = solana_pubkey::new_rand();
         let index = AccountsIndex::<bool, bool>::default_for_tests();
         let mut gc = ReclaimsSlotList::new();
-        index.upsert(0, 0, &key, true, &mut gc, UPSERT_RECLAIM_TEST_DEFAULT);
+        index.upsert(0, &key, true, &mut gc);
         assert!(gc.is_empty());
 
         let ancestors = Ancestors::from(vec![0]);
@@ -1304,14 +992,7 @@ mod tests {
 
         let mut pubkeys: Vec<Pubkey> = std::iter::repeat_with(|| {
             let new_pubkey = solana_pubkey::new_rand();
-            index.upsert(
-                root_slot,
-                root_slot,
-                &new_pubkey,
-                true,
-                &mut ReclaimsSlotList::new(),
-                UPSERT_RECLAIM_TEST_DEFAULT,
-            );
+            index.upsert(root_slot, &new_pubkey, true, &mut ReclaimsSlotList::new());
             new_pubkey
         })
         .take(num_pubkeys.saturating_sub(1))
@@ -1319,14 +1000,7 @@ mod tests {
 
         if num_pubkeys != 0 {
             pubkeys.push(Pubkey::default());
-            index.upsert(
-                root_slot,
-                root_slot,
-                &Pubkey::default(),
-                true,
-                &mut ReclaimsSlotList::new(),
-                UPSERT_RECLAIM_TEST_DEFAULT,
-            );
+            index.upsert(root_slot, &Pubkey::default(), true, &mut ReclaimsSlotList::new());
         }
 
         (index, pubkeys)
@@ -1361,7 +1035,7 @@ mod tests {
         let key = solana_pubkey::new_rand();
         let index = AccountsIndex::<bool, bool>::default_for_tests();
         let mut gc = ReclaimsSlotList::new();
-        index.upsert(0, 0, &key, true, &mut gc, UPSERT_RECLAIM_TEST_DEFAULT);
+        index.upsert(0, &key, true, &mut gc);
         assert!(gc.is_empty());
 
         let ancestors = Ancestors::from(vec![0]);
@@ -1379,7 +1053,7 @@ mod tests {
         let index = AccountsIndex::<u64, u64>::default_for_tests();
         let ancestors = Ancestors::from(vec![0]);
         let mut gc = ReclaimsSlotList::new();
-        index.upsert(0, 0, &key, 1, &mut gc, UPSERT_RECLAIM_TEST_DEFAULT);
+        index.upsert(0, &key, 1, &mut gc);
         assert!(gc.is_empty());
         index
             .get_with_and_then(&key, &ancestors, false, |slot_list_item| {
@@ -1389,7 +1063,7 @@ mod tests {
             .unwrap();
 
         let mut gc = ReclaimsSlotList::new();
-        index.upsert(0, 0, &key, 0, &mut gc, UPSERT_RECLAIM_TEST_DEFAULT);
+        index.upsert(0, &key, 0, &mut gc);
         assert_eq!(gc, ReclaimsSlotList::from([(0, 1)]));
         index
             .get_with_and_then(&key, &ancestors, false, |slot_list_item| {
@@ -1405,9 +1079,7 @@ mod tests {
         let index = AccountsIndex::<bool, bool>::default_for_tests();
         let ancestors = Ancestors::from(vec![0]);
         let mut gc = ReclaimsSlotList::new();
-        index.upsert(0, 0, &key, true, &mut gc, UpsertReclaim::IgnoreReclaims);
-        assert!(gc.is_empty());
-        index.upsert(1, 1, &key, false, &mut gc, UpsertReclaim::IgnoreReclaims);
+        index.upsert(0, &key, true, &mut gc);
         assert!(gc.is_empty());
         index
             .get_with_and_then(&key, &ancestors, false, |slot_list_item| {
@@ -1415,6 +1087,9 @@ mod tests {
                 assert!(slot_list_item.info());
             })
             .unwrap();
+        // The newer slot replaces the entry, reclaiming slot 0's version
+        index.upsert(1, &key, false, &mut gc);
+        assert_eq!(gc, [(0, true)]);
         let ancestors = Ancestors::from(vec![1]);
         index
             .get_with_and_then(&key, &ancestors, false, |slot_list_item| {
@@ -1429,21 +1104,20 @@ mod tests {
         let key = solana_pubkey::new_rand();
         let index = AccountsIndex::<bool, bool>::default_for_tests();
         let mut gc = ReclaimsSlotList::new();
-        let max_root = 3;
-        index.upsert(0, 0, &key, true, &mut gc, UpsertReclaim::IgnoreReclaims);
+        let max_root = 4;
+        index.upsert(0, &key, true, &mut gc);
         assert!(gc.is_empty());
-        index.upsert(1, 1, &key, false, &mut gc, UpsertReclaim::IgnoreReclaims);
-        index.upsert(2, 2, &key, true, &mut gc, UpsertReclaim::IgnoreReclaims);
-        index.upsert(3, 3, &key, true, &mut gc, UpsertReclaim::IgnoreReclaims);
-        index.upsert(4, 4, &key, true, &mut gc, UpsertReclaim::IgnoreReclaims);
+        index.upsert(1, &key, false, &mut gc);
+        index.upsert(2, &key, true, &mut gc);
+        index.upsert(3, &key, true, &mut gc);
+        index.upsert(4, &key, true, &mut gc);
 
-        // Updating index should not purge older roots, only purges
-        // previous updates within the same slot
-        assert_eq!(gc, ReclaimsSlotList::new());
+        // Each update replaces the entry, reclaiming the version before it
+        assert_eq!(gc, [(0, true), (1, false), (2, true), (3, true)]);
         let ancestors = Ancestors::from(vec![max_root]);
         index
             .get_with_and_then(&key, &ancestors, false, |slot_list_item| {
-                assert_eq!(slot_list_item.slot(), 3);
+                assert_eq!(slot_list_item.slot(), 4);
                 assert!(slot_list_item.info());
             })
             .unwrap();
@@ -1456,7 +1130,7 @@ mod tests {
             |pubkey, index| {
                 if pubkey == &key {
                     found_key = true;
-                    assert_eq!((index.info(), index.slot()), (true, 3));
+                    assert_eq!((index.info(), index.slot()), (true, 4));
                 };
                 num += 1
             },
@@ -1472,14 +1146,14 @@ mod tests {
         let index = AccountsIndex::<u64, u64>::default_for_tests();
         let mut reclaims = ReclaimsSlotList::new();
 
-        index.upsert(0, 0, &key, 0, &mut reclaims, UPSERT_RECLAIM_TEST_DEFAULT);
+        index.upsert(0, &key, 0, &mut reclaims);
         // Cached item should not be reclaimed
         assert!(reclaims.is_empty());
 
         // Slot list should only have a single entry
         assert_eq!(index.slot_list_len(&key), 1);
 
-        index.upsert(0, 0, &key, 0, &mut reclaims, UPSERT_RECLAIM_TEST_DEFAULT);
+        index.upsert(0, &key, 0, &mut reclaims);
 
         // Uncached item should be returned as reclaim
         assert!(!reclaims.is_empty());
@@ -1496,27 +1170,16 @@ mod tests {
         let mut gc = ReclaimsSlotList::new();
 
         let slot = 5;
-        index.upsert(
-            slot,
-            slot,
-            &key,
-            100,
-            &mut gc,
-            UpsertReclaim::IgnoreReclaims,
-        );
+        index.upsert(slot, &key, 100, &mut gc);
         assert_eq!(index.slot_list_len(&key), 1);
 
         let account_info = 200;
 
         index.replace(slot, slot, &key, account_info);
 
-        // Slot list now holds the new account_info at the same slot.
-        let slot_list = index.get_and_then(&key, |entry| {
-            (false, entry.unwrap().slot_list_read_lock().clone_list())
-        });
-        assert_eq!(slot_list, SlotList::from([(slot, account_info)]));
-        // Replace doesn't change the slot list length.
-        assert_eq!(index.slot_list_len(&key), 1);
+        // The entry now holds the new account_info at the same slot.
+        let item = index.get_and_then(&key, |entry| (false, *entry.unwrap().read_item()));
+        assert_eq!(item, (slot, account_info));
     }
 
     #[test]
@@ -1529,84 +1192,44 @@ mod tests {
         let old_slot = 5;
         let new_slot = 10;
         let account_info = 200;
-        index.upsert(
-            old_slot,
-            old_slot,
-            &key,
-            100,
-            &mut gc,
-            UpsertReclaim::IgnoreReclaims,
-        );
+        index.upsert(old_slot, &key, 100, &mut gc);
         assert_eq!(index.slot_list_len(&key), 1);
 
         index.replace(new_slot, old_slot, &key, account_info);
 
-        let slot_list = index.get_and_then(&key, |entry| {
-            (false, entry.unwrap().slot_list_read_lock().clone_list())
-        });
-        assert_eq!(slot_list, SlotList::from([(new_slot, account_info)]));
-        // Moving an entry between slots must not change the slot list length.
-        assert_eq!(index.slot_list_len(&key), 1);
+        let item = index.get_and_then(&key, |entry| (false, *entry.unwrap().read_item()));
+        assert_eq!(item, (new_slot, account_info));
     }
 
     #[test]
-    #[should_panic(expected = "Expected to find a slot to replace in the slot list")]
+    #[should_panic(expected = "Expected to find 99 to replace")]
     fn test_replace_missing_old_slot_panics() {
         let key = solana_pubkey::new_rand();
         let index = AccountsIndex::<u64, u64>::default_for_tests();
         let mut gc = ReclaimsSlotList::new();
 
-        index.upsert(5, 5, &key, 100, &mut gc, UpsertReclaim::IgnoreReclaims);
+        index.upsert(5, &key, 100, &mut gc);
         // No entry at slot 99 — replace must panic rather than silently appending.
         index.replace(10, 99, &key, 200);
     }
 
     #[test]
-    fn test_latest_slot() {
-        let slot_slice = vec![(0, true), (5, true), (3, true), (7, true)];
-        let index = AccountsIndex::<bool, bool>::default_for_tests();
+    fn test_is_visible() {
+        type Index = AccountsIndex<bool, bool>;
 
-        // No ancestors: every slot is a root, so return the newest slot (7)
-        assert_eq!(index.latest_slot(None, &slot_slice, None).unwrap(), 3);
+        // No ancestors and no max_root: every slot is a root, so visible
+        assert!(Index::is_visible(7, None, None));
 
-        // Given a max_root, should return the newest slot <= max_root (5)
-        assert_eq!(index.latest_slot(None, &slot_slice, Some(5)).unwrap(), 1);
+        // Given a max_root, only roots <= max_root are visible
+        assert!(Index::is_visible(5, None, Some(5)));
+        assert!(!Index::is_visible(7, None, Some(5)));
 
-        // Given a max_root between slots, should return the newest slot <= max_root (3)
-        assert_eq!(index.latest_slot(None, &slot_slice, Some(4)).unwrap(), 2);
-
-        // Given a max_root, should filter out roots < max_root, but specified
-        // ancestors should not be affected
+        // Ancestors are visible regardless of max_root
         let ancestors = Ancestors::from(vec![3, 7]);
-        assert_eq!(
-            index
-                .latest_slot(Some(&ancestors), &slot_slice, Some(4))
-                .unwrap(),
-            3
-        );
-        assert_eq!(
-            index
-                .latest_slot(Some(&ancestors), &slot_slice, Some(7))
-                .unwrap(),
-            3
-        );
-
-        // Given no max_root, should just return the greatest ancestor or root
-        assert_eq!(
-            index
-                .latest_slot(Some(&ancestors), &slot_slice, None)
-                .unwrap(),
-            3
-        );
-
-        // Given ancestors that are *older* than the newest root, should still return ancestors
-        let ancestors = Ancestors::from(vec![3]);
-        assert_eq!(
-            index
-                .latest_slot(Some(&ancestors), &slot_slice, None)
-                .unwrap(),
-            2
-        );
+        assert!(Index::is_visible(7, Some(&ancestors), Some(4)));
+        assert!(Index::is_visible(3, Some(&ancestors), Some(2)));
+        assert!(!Index::is_visible(5, Some(&ancestors), Some(4)));
+        assert!(Index::is_visible(4, Some(&ancestors), Some(4)));
     }
 
     #[test]
@@ -1658,155 +1281,6 @@ mod tests {
         assert!(!called);
     }
 
-    #[test]
-    fn test_reclaim_older_items_in_slot_list() {
-        let key = solana_pubkey::new_rand();
-        let index = AccountsIndex::<u64, u64>::default_for_tests();
-        let mut gc = ReclaimsSlotList::new();
-        let reclaim_slot = 5;
-        let account_value = 50;
-
-        // Insert multiple older items into the slot list
-        for slot in 0..reclaim_slot {
-            index.upsert(
-                slot,
-                slot,
-                &key,
-                slot,
-                &mut gc,
-                UpsertReclaim::IgnoreReclaims,
-            );
-        }
-        assert_eq!(index.slot_list_len(&key), reclaim_slot as usize);
-
-        // Insert an item newer than the one that we will reclaim old slots on
-        index.upsert(
-            reclaim_slot + 1,
-            reclaim_slot + 1,
-            &key,
-            account_value + 1,
-            &mut gc,
-            UpsertReclaim::IgnoreReclaims,
-        );
-        assert_eq!(index.slot_list_len(&key), (reclaim_slot + 1) as usize);
-
-        // Reclaim all older slots
-        index.upsert(
-            reclaim_slot,
-            reclaim_slot,
-            &key,
-            account_value,
-            &mut gc,
-            UpsertReclaim::ReclaimOldSlots,
-        );
-
-        // Verify that older items are reclaimed
-        assert_eq!(gc.len(), reclaim_slot as usize);
-        for (slot, value) in gc.iter() {
-            assert!(*slot < reclaim_slot);
-            assert_eq!(*value, *slot);
-        }
-
-        // Verify that the item added is in in the slot list
-        let ancestors = Ancestors::from(vec![reclaim_slot]);
-        index
-            .get_with_and_then(&key, &ancestors, false, |slot_list_item| {
-                assert_eq!(slot_list_item.slot(), reclaim_slot);
-                assert_eq!(slot_list_item.info(), account_value);
-            })
-            .unwrap();
-
-        // Verify that the newer item remains in the slot list
-        let ancestors = Ancestors::from(vec![reclaim_slot + 1]);
-        index
-            .get_with_and_then(&key, &ancestors, false, |slot_list_item| {
-                assert_eq!(slot_list_item.slot(), reclaim_slot + 1);
-                assert_eq!(slot_list_item.info(), account_value + 1);
-            })
-            .unwrap();
-    }
-
-    #[test]
-    fn test_purge_older_root_entries() {
-        let index = AccountsIndex::<bool, bool>::default_for_tests();
-        let entry = AccountMapEntry::new(
-            SlotList::from_iter([(1, true), (2, true), (5, true), (9, true)]),
-            AccountMapEntryMeta::default(),
-        );
-        let mut slot_list = entry.slot_list_write_lock();
-        let mut reclaims = ReclaimsWithNewestSlot::new();
-
-        // No max clean root: keep the newest slot (9), reclaim everything older.
-        assert!(!index.purge_older_root_entries(&mut slot_list, &mut reclaims, Slot::MAX));
-        assert_eq!(
-            reclaims,
-            ReclaimsWithNewestSlot::from([((1, true), 9), ((2, true), 9), ((5, true), 9)])
-        );
-        assert_eq!(slot_list.clone_list(), SlotList::from_iter([(9, true)]));
-
-        // Pass a max root >= than any root in the slot list, should not affect
-        // outcome
-        slot_list.assign([(1, true), (2, true), (5, true), (9, true)]);
-        reclaims = ReclaimsWithNewestSlot::new();
-        assert!(!index.purge_older_root_entries(&mut slot_list, &mut reclaims, 6));
-        assert_eq!(
-            reclaims,
-            ReclaimsWithNewestSlot::from([((1, true), 5), ((2, true), 5)])
-        );
-        assert_eq!(
-            slot_list.clone_list(),
-            SlotList::from_iter([(5, true), (9, true)])
-        );
-
-        // Pass a max root, earlier slots should be reclaimed
-        slot_list.assign([(1, true), (2, true), (5, true), (9, true)]);
-        reclaims = ReclaimsWithNewestSlot::new();
-        assert!(!index.purge_older_root_entries(&mut slot_list, &mut reclaims, 5));
-        assert_eq!(
-            reclaims,
-            ReclaimsWithNewestSlot::from([((1, true), 5), ((2, true), 5)])
-        );
-        assert_eq!(
-            slot_list.clone_list(),
-            SlotList::from_iter([(5, true), (9, true)])
-        );
-
-        // Max clean root 2: newest slot <= 2 is 2, so only slot 1 is older and reclaimed.
-        slot_list.assign([(1, true), (2, true), (5, true), (9, true)]);
-        reclaims = ReclaimsWithNewestSlot::new();
-        assert!(!index.purge_older_root_entries(&mut slot_list, &mut reclaims, 2));
-        assert_eq!(reclaims, ReclaimsWithNewestSlot::from([((1, true), 2)]));
-        assert_eq!(
-            slot_list.clone_list(),
-            SlotList::from_iter([(2, true), (5, true), (9, true)])
-        );
-
-        // Max clean root 1: newest slot <= 1 is 1 and nothing is older, so nothing
-        // is reclaimed.
-        slot_list.assign([(1, true), (2, true), (5, true), (9, true)]);
-        reclaims = ReclaimsWithNewestSlot::new();
-        assert!(!index.purge_older_root_entries(&mut slot_list, &mut reclaims, 1));
-        assert!(reclaims.is_empty());
-        assert_eq!(
-            slot_list.clone_list(),
-            SlotList::from_iter([(1, true), (2, true), (5, true), (9, true)])
-        );
-
-        // Pass a max root that doesn't exist in the list but is greater than
-        // some of the roots in the list, shouldn't return those smaller roots
-        slot_list.assign([(1, true), (2, true), (5, true), (9, true)]);
-        reclaims = ReclaimsWithNewestSlot::new();
-        assert!(!index.purge_older_root_entries(&mut slot_list, &mut reclaims, 7));
-        assert_eq!(
-            reclaims,
-            ReclaimsWithNewestSlot::from([((1, true), 5), ((2, true), 5)])
-        );
-        assert_eq!(
-            slot_list.clone_list(),
-            SlotList::from_iter([(5, true), (9, true)])
-        );
-    }
-
     impl IndexValue for bool {}
     impl IndexValue for u64 {}
     impl DiskIndexValue for bool {}
@@ -1826,56 +1300,7 @@ mod tests {
 
     impl<T: IndexValue> AccountsIndex<T, T> {
         fn upsert_simple_test(&self, key: &Pubkey, slot: Slot, value: T) {
-            let mut gc = ReclaimsSlotList::new();
-
-            // It is invalid to reclaim older slots if the slot being upserted
-            // is unrooted
-            let reclaim_method = UpsertReclaim::IgnoreReclaims;
-
-            self.upsert(slot, slot, key, value, &mut gc, reclaim_method);
-            assert!(gc.is_empty());
+            self.upsert(slot, key, value, &mut ReclaimsSlotList::new());
         }
-    }
-
-    #[test]
-    fn test_clean_rooted_entries_return() {
-        let value = true;
-        let key = solana_pubkey::new_rand();
-        let key_unknown = solana_pubkey::new_rand();
-        let index = AccountsIndex::<bool, bool>::default_for_tests();
-        let slot1 = 1;
-        let slot2 = 2;
-
-        let mut gc = ReclaimsWithNewestSlot::new();
-        // an unknown key has no index entry, so nothing is removed
-        assert!(!index.clean_rooted_entries(&key_unknown, &mut gc, Slot::MAX));
-
-        index.upsert_simple_test(&key, slot1, value);
-
-        assert!(!index.clean_rooted_entries(&key, &mut gc, slot2));
-        index.upsert_simple_test(&key, slot2, value);
-
-        index.get_and_then(&key, |entry| {
-            let account_map_entry = entry.unwrap();
-            let slot_list = account_map_entry.slot_list_read_lock();
-            assert_eq!(2, slot_list.len());
-            assert_eq!(&[(slot1, value), (slot2, value)], slot_list.as_ref());
-            (false, ())
-        });
-        assert!(!index.clean_rooted_entries(&key, &mut gc, slot1));
-        assert_eq!(
-            2,
-            index.get_and_then(&key, |entry| (
-                false,
-                entry.unwrap().slot_list_lock_read_len()
-            ))
-        );
-
-        assert!(gc.is_empty());
-        assert!(!index.clean_rooted_entries(&key, &mut gc, slot2));
-        // The slot1 entry was reclaimed, updated by the surviving slot2 entry
-        assert_eq!(gc, ReclaimsWithNewestSlot::from([((slot1, value), slot2)]));
-        // The slot1 entry was removed at reclaim, leaving only the slot2 entry in the slot list
-        assert_eq!(index.slot_list_len(&key), 1);
     }
 }

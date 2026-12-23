@@ -275,7 +275,7 @@ impl SnapshotRequestHandler {
         flush_accounts_cache_time.stop();
 
         let mut clean_time = Measure::start("clean_time");
-        snapshot_root_bank.clean_accounts();
+        snapshot_root_bank.sweep_accounts();
         clean_time.stop();
 
         let (_, shrink_ancient_time_us) = measure_us!(snapshot_root_bank.shrink_ancient_slots());
@@ -509,8 +509,8 @@ impl AccountsBackgroundService {
                         //
                         // Proof: Assume for contradiction that we find a snapshot request for slot
                         // `N` here, but cleanup has already happened on some slot `M >= N`.
-                        // Because the call to `bank.clean_accounts(true)` (in the code below)
-                        // implies we only clean slots `<= bank - 1`, then that means in some
+                        // Because the flush (in the code below) only flushes slots
+                        // `<= bank - 1`, then that means in some
                         // *previous* iteration of this loop, we must have gotten a root bank for
                         // slot some slot `R` where `R > N`, but did not see the snapshot for `N`
                         // in the snapshot request channel.
@@ -562,9 +562,8 @@ impl AccountsBackgroundService {
                                 .snapshot_request_handler
                                 .peek_next_snapshot_request_slot(max_flush_slot);
 
-                            // We cannot clean past the next snapshot request slot because it may
-                            // have zero-lamport accounts.  See the comments in
-                            // Bank::clean_accounts() for more information.
+                            // We cannot flush past the next snapshot request slot, because flush
+                            // reclaims versions the snapshot still needs.
                             let max_clean_slot_inclusive = cmp::min(
                                 next_snapshot_request_slot.unwrap_or(Slot::MAX),
                                 max_flush_slot,
@@ -585,7 +584,7 @@ impl AccountsBackgroundService {
                                 bank.rc
                                     .accounts
                                     .accounts_db
-                                    .clean_accounts(max_clean_slot_inclusive);
+                                    .sweep_accounts(max_clean_slot_inclusive);
                                 last_cleaned_slot = max_clean_slot_inclusive;
                                 previous_clean_time = Instant::now();
                             }

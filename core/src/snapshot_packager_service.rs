@@ -154,7 +154,7 @@ impl SnapshotPackagerService {
                     let io_setup = io_setup.with_direct_io(snapshot_config.use_direct_io);
                     if let SnapshotKind::Archive(snapshot_archive_kind) = snapshot_kind {
                         // Archiving the snapshot package is not allowed to fail.
-                        // AccountsBackgroundService calls `clean_accounts()` with a value for
+                        // AccountsBackgroundService calls `sweep_accounts()` with a value for
                         // latest_full_snapshot_slot that requires this archive call to succeed.
                         if let Err(err) = snapshot_utils::archive_snapshot_package(
                             snapshot_archive_kind,

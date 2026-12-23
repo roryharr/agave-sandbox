@@ -769,7 +769,7 @@ mod tests {
                 tests::{ACCOUNTS_DB_CONFIG_APPEND_VEC, ACCOUNTS_DB_CONFIG_SPLIT_FILE},
             },
             accounts_file,
-            accounts_index::{AccountsIndex, ReclaimsSlotList, UpsertReclaim},
+            accounts_index::{AccountsIndex, ReclaimsSlotList},
             append_vec::AppendVec,
             is_zero_lamport::IsZeroLamport as _,
             storable_accounts::StorableAccountsBySlot,
@@ -859,11 +859,9 @@ mod tests {
                         );
                         db.accounts_index.upsert(
                             slot,
-                            slot,
                             account.pubkey(),
                             info,
                             &mut ReclaimsSlotList::new(),
-                            UpsertReclaim::IgnoreReclaims,
                         );
                     })
                     .expect("must scan accounts storage");
@@ -1025,14 +1023,7 @@ mod tests {
                 StorageLocation::AccountsFile(storage.id(), offsets[0]),
                 account.lamports() == 0,
             );
-            index.upsert(
-                slot,
-                slot,
-                pubkey,
-                account_info,
-                &mut ReclaimsSlotList::new(),
-                UpsertReclaim::IgnoreReclaims,
-            );
+            index.upsert(slot, pubkey, account_info, &mut ReclaimsSlotList::new());
         }
     }
 

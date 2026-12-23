@@ -234,14 +234,7 @@ impl<'a> SnapshotMinimizer<'a> {
                 .accounts_index
                 .get_and_then(&pubkey, |entry| {
                     if let Some(entry) = entry {
-                        let max_slot = entry
-                            .slot_list_read_lock()
-                            .iter()
-                            .map(|(slot, _)| *slot)
-                            .max();
-                        if let Some(max_slot) = max_slot {
-                            minimized_slot_set.insert(max_slot);
-                        }
+                        minimized_slot_set.insert(entry.read_item().0);
                     }
                     (false, ())
                 });
@@ -594,46 +587,6 @@ mod tests {
         ); // snapshot slot is untouched, so still has all 300 accounts
     }
 
-    /// Purging an account from a filtered storage must remove its slot list entry when the
-    /// account is still alive in a later slot.
-    #[test]
-    fn test_minimize_accounts_db_unrefs_multi_ref_accounts() {
-        let (genesis_config, _) = create_genesis_config(1_000_000);
-        let bank = Arc::new(Bank::new_for_tests(&genesis_config));
-        let accounts = &bank.accounts().accounts_db;
-
-        let pubkey_keep = Pubkey::new_unique();
-        let pubkey_multi = Pubkey::new_unique();
-        let account = AccountSharedData::empty(223, &Pubkey::default());
-
-        // pubkey_multi is stored in both slot 1 and slot 2; pubkey_keep keeps slot 1's
-        // storage out of the dead slot set
-        accounts.store_for_tests((
-            1,
-            [(&pubkey_keep, &account), (&pubkey_multi, &account)].as_slice(),
-        ));
-        accounts.add_root_for_tests(1);
-        accounts.store_for_tests((2, [(&pubkey_multi, &account)].as_slice()));
-        accounts.add_root_for_tests(2);
-        // Flush without clean so pubkey_multi keeps both slot list entries
-        accounts.flush_rooted_accounts_cache_without_clean();
-
-        assert_eq!(accounts.accounts_index.slot_list_len(&pubkey_multi), 2);
-
-        let minimized_account_set = DashSet::new();
-        minimized_account_set.insert(pubkey_keep);
-        let minimizer = SnapshotMinimizer {
-            bank: &bank,
-            starting_slot: 2,
-            minimized_account_set,
-        };
-        minimizer.minimize_accounts_db();
-
-        // filter_storage purged (pubkey_multi, slot 1) from the index; the slot 2 entry
-        // keeps it alive
-        assert_eq!(accounts.accounts_index.slot_list_len(&pubkey_multi), 1);
-    }
-
     /// A dead slot whose storage carries a shrink-produced tombstone must still purge
     /// cleanly: `minimize` declares the minimized bank's slot as the latest full snapshot
     /// slot, so `purge_slot_storage` marks the tombstone-only remainder dead instead of
@@ -675,7 +628,7 @@ mod tests {
         // zero-lamport single-ref account and shrink carries it forward as a tombstone:
         // its bytes stay in tombstone_slot's storage while its index entry is removed
         accounts.set_latest_full_snapshot_slot(tombstone_slot - 1);
-        accounts.clean_accounts_for_tests();
+        accounts.sweep_accounts_for_tests();
         assert!(!accounts.contains(&zero_lamport_pubkey));
         assert_eq!(
             accounts
@@ -748,7 +701,7 @@ mod tests {
         // not covered by the full snapshot so clean and shrink leave it untouched.
         // When minimize is called, it is a tombstone-only storage which should be
         // removed as a dead slot
-        accounts.clean_accounts_for_tests();
+        accounts.sweep_accounts_for_tests();
         assert!(!accounts.contains(&zero_lamport_pubkey));
         assert_eq!(
             accounts

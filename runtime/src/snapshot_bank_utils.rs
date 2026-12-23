@@ -762,7 +762,7 @@ pub fn bank_to_full_snapshot_archive(
     bank.squash(); // Bank may not be a root
     bank.rehash(); // Bank may have been manually modified by the caller
     bank.force_flush_accounts_cache();
-    bank.clean_accounts();
+    bank.sweep_accounts();
 
     let snapshot_archive_kind = SnapshotArchiveKind::Full;
 
@@ -828,7 +828,7 @@ pub fn bank_to_incremental_snapshot_archive(
     bank.squash(); // Bank may not be a root
     bank.rehash(); // Bank may have been manually modified by the caller
     bank.force_flush_accounts_cache();
-    bank.clean_accounts();
+    bank.sweep_accounts();
     // Uses the hot index if it was sealed at `bank`, else the storages after the full snapshot
     let incremental_accounts = bank
         .rc
@@ -994,7 +994,7 @@ mod tests {
         bank.squash(); // Bank may not be a root
         bank.rehash(); // Bank may have been manually modified by the caller
         bank.force_flush_accounts_cache();
-        bank.clean_accounts();
+        bank.sweep_accounts();
 
         let bank_snapshot_package = BankSnapshotPackage {
             bank_fields: bank.get_fields_to_serialize(),
@@ -1684,7 +1684,7 @@ mod tests {
         // at slot 2 as the lone reference
         bank3.squash();
         bank3.force_flush_accounts_cache();
-        bank3.clean_accounts();
+        bank3.sweep_accounts();
 
         let accounts_db = &bank3.rc.accounts.accounts_db;
         // full snapshot is older than slot 2, so shrink keeps the tombstone instead of purging
@@ -1743,7 +1743,7 @@ mod tests {
     /// slot 3:
     ///     - remove Account2's reference back to slot 2 by transferring from the mint to Account2
     /// slot 4:
-    ///     - ensure `clean_accounts()` has run and that Account1 is gone
+    ///     - ensure `sweep_accounts()` has run and that Account1 is gone
     ///     - take another incremental snapshot
     ///     - ensure deserializing from this snapshots is equal to this bank
     ///     - ensure Account1 hasn't come back from the dead
@@ -1880,7 +1880,7 @@ mod tests {
 
         // Ensure account1 has been cleaned/purged from everywhere
         bank4.squash();
-        bank4.clean_accounts();
+        bank4.sweep_accounts();
         assert!(
             bank4.get_account_modified_slot(&key1.pubkey()).is_none(),
             "Ensure Account1 has been cleaned and purged from AccountsDb"

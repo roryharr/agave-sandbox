@@ -291,7 +291,7 @@ mod serde_snapshot_tests {
             if pass == 0 {
                 accounts.add_root_and_flush_write_cache(0);
                 accounts.check_storage(0, 100, 100);
-                accounts.clean_accounts_for_tests();
+                accounts.sweep_accounts_for_tests();
                 accounts.check_accounts(&pubkeys, 0, 100, 1);
                 // clean should have done nothing
                 continue;
@@ -328,7 +328,7 @@ mod serde_snapshot_tests {
 
             // Modify first 20 of the accounts from slot 0 in slot 2
             accounts.modify_accounts(&pubkeys, latest_slot, 20, 4);
-            accounts.clean_accounts_for_tests();
+            accounts.sweep_accounts_for_tests();
             // Overwrite account 31 from slot 0 with lamports=0 into slot 2.
             // Slot 2 should now have 20 + 1 = 21 accounts
             let account = AccountSharedData::empty(0, AccountSharedData::default().owner());
@@ -343,7 +343,7 @@ mod serde_snapshot_tests {
 
             let ancestors = linear_ancestors(latest_slot);
 
-            accounts.clean_accounts_for_tests();
+            accounts.sweep_accounts_for_tests();
             // The first 20 accounts of slot 0 have been updated in slot 2, as well as
             // accounts 30 and  31 (overwritten with zero-lamport accounts in slot 1 and
             // slot 2 respectively), so only 78 accounts are left in slot 0's storage entries.
@@ -412,7 +412,7 @@ mod serde_snapshot_tests {
 
         accounts.print_accounts_stats("accounts");
 
-        accounts.clean_accounts_for_tests();
+        accounts.sweep_accounts_for_tests();
 
         accounts.print_accounts_stats("accounts_post_purge");
 
@@ -421,7 +421,9 @@ mod serde_snapshot_tests {
 
         accounts.print_accounts_stats("reconstructed");
 
-        accounts.assert_load_account(current_slot, pubkey, zero_lamport);
+        // Restore finalizes the zero-lamport account as a tombstone
+        accounts.assert_not_load_account(current_slot, pubkey);
+        accounts.assert_load_account(current_slot, pubkey2, some_lamport + 1);
     }
 
     fn with_chained_zero_lamport_accounts<F>(f: F)
@@ -499,7 +501,7 @@ mod serde_snapshot_tests {
             // removed immediately. Set latest full snapshot slot to zero to avoid cleaning
             // zero lamport accounts
             accounts.set_latest_full_snapshot_slot(0);
-            accounts.clean_accounts_for_tests();
+            accounts.sweep_accounts_for_tests();
             reconstruct_accounts_db_via_serialization(&accounts, ACCOUNTS_DB_CONFIG_FOR_TESTING)
         });
     }
@@ -514,7 +516,7 @@ mod serde_snapshot_tests {
             );
             accounts.print_accounts_stats("after_reconstruct");
             accounts.set_latest_full_snapshot_slot(0);
-            accounts.clean_accounts_for_tests();
+            accounts.sweep_accounts_for_tests();
             reconstruct_accounts_db_via_serialization(&accounts, ACCOUNTS_DB_CONFIG_FOR_TESTING)
         });
     }
@@ -579,7 +581,7 @@ mod serde_snapshot_tests {
             reconstruct_accounts_db_via_serialization(&accounts, ACCOUNTS_DB_CONFIG_FOR_TESTING);
         accounts.set_latest_full_snapshot_slot(0);
         accounts.print_count_and_status("before purge zero");
-        accounts.clean_accounts_for_tests();
+        accounts.sweep_accounts_for_tests();
         accounts.print_count_and_status("after purge zero");
 
         accounts.assert_load_account(current_slot, pubkey, old_lamport);
@@ -662,22 +664,13 @@ mod serde_snapshot_tests {
         // pubkey1 to be revived as the state of step A.
         // So, prevent that from happening by introducing refcount
         ((current_slot - 1)..=current_slot).for_each(|slot| accounts.flush_root_write_cache(slot));
-        accounts.clean_accounts_for_tests();
+        accounts.sweep_accounts_for_tests();
 
         // Reconstruct the database from the snapshot to simulate a restore
         let accounts =
             reconstruct_accounts_db_via_serialization(&accounts, ACCOUNTS_DB_CONFIG_FOR_TESTING);
 
-        // At this point pubkey 1 has been restored as a zero lamport account
-        accounts.assert_load_account(current_slot, pubkey1, zero_lamport);
-        accounts.assert_load_account(current_slot, pubkey2, old_lamport);
-        accounts.assert_load_account(current_slot, dummy_pubkey, dummy_lamport);
-
-        // Regardless of the snapshot slot the zero-lamport pubkey1 is turned into a tombstone
-        // by clean
-        accounts.set_latest_full_snapshot_slot(0);
-        accounts.clean_accounts_for_tests();
-
+        // Restore finalizes the zero-lamport pubkey1 as a tombstone; it must not revive
         accounts.assert_not_load_account(current_slot, pubkey1);
         accounts.assert_load_account(current_slot, pubkey2, old_lamport);
         accounts.assert_load_account(current_slot, dummy_pubkey, dummy_lamport);
@@ -717,7 +710,7 @@ mod serde_snapshot_tests {
         }
         accounts.add_root_and_flush_write_cache(current_slot);
 
-        accounts.clean_accounts_for_tests();
+        accounts.sweep_accounts_for_tests();
 
         assert_eq!(
             pubkey_count,

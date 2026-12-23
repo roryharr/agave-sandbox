@@ -99,6 +99,44 @@ impl AccountStorage {
         }
     }
 
+    /// Returns the accessor for the account at `account_info` in the storage at `slot`, or None
+    /// if that storage is gone
+    pub(crate) fn try_get_account_accessor(
+        &self,
+        slot: Slot,
+        account_info: AccountInfo,
+    ) -> Option<LoadedAccountAccessor> {
+        match account_info.storage_location() {
+            StorageLocation::AccountsFile(store_id, offset) => self
+                .get_account_storage_entry(slot, store_id)
+                .map(|storage_entry| LoadedAccountAccessor {
+                    storage_entry,
+                    offset,
+                }),
+        }
+    }
+
+    /// Returns the accessor for a version of an account displaced from the index by a newer
+    /// version while generating the index at startup. Storages are only removed after startup
+    /// resolves these versions, so the storage is present.
+    pub(crate) fn get_displaced_account_accessor(
+        &self,
+        slot: Slot,
+        account_info: AccountInfo,
+    ) -> LoadedAccountAccessor {
+        match account_info.storage_location() {
+            StorageLocation::AccountsFile(store_id, offset) => {
+                let storage_entry = self
+                    .get_account_storage_entry(slot, store_id)
+                    .expect("the storage of a displaced startup version is present");
+                LoadedAccountAccessor {
+                    storage_entry,
+                    offset,
+                }
+            }
+        }
+    }
+
     /// returns true if shrink in progress is NOT active
     pub(crate) fn no_shrink_in_progress(&self) -> bool {
         self.shrink_in_progress_map.read().unwrap().is_empty()

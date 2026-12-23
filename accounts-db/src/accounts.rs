@@ -477,6 +477,6 @@ mod tests {
             old_pubkey = pubkey;
             accounts.add_root_and_flush_write_cache(i);
         }
-        accounts.accounts_db.clean_accounts_for_tests();
+        accounts.accounts_db.sweep_accounts_for_tests();
     }
 }

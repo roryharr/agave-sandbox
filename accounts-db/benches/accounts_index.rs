@@ -3,9 +3,7 @@ use {
     rand::{Rng, rng},
     solana_accounts_db::{
         account_info::AccountInfo,
-        accounts_index::{
-            ACCOUNTS_INDEX_CONFIG_FOR_BENCHMARKS, AccountsIndex, ReclaimsSlotList, UpsertReclaim,
-        },
+        accounts_index::{ACCOUNTS_INDEX_CONFIG_FOR_BENCHMARKS, AccountsIndex, ReclaimsSlotList},
     },
     std::sync::Arc,
 };
@@ -29,14 +27,7 @@ fn bench_accounts_index(c: &mut Criterion) {
     );
     for f in 0..NUM_FORKS {
         for pubkey in pubkeys.iter().take(NUM_PUBKEYS) {
-            index.upsert(
-                f,
-                f,
-                pubkey,
-                AccountInfo::default(),
-                &mut reclaims,
-                UpsertReclaim::ReclaimOldSlots,
-            );
+            index.upsert(f, pubkey, AccountInfo::default(), &mut reclaims);
         }
     }
 
@@ -45,14 +36,7 @@ fn bench_accounts_index(c: &mut Criterion) {
         b.iter(|| {
             for _p in 0..NUM_PUBKEYS {
                 let pubkey = rng().random_range(0..NUM_PUBKEYS);
-                index.upsert(
-                    fork,
-                    fork,
-                    &pubkeys[pubkey],
-                    AccountInfo::default(),
-                    &mut reclaims,
-                    UpsertReclaim::ReclaimOldSlots,
-                );
+                index.upsert(fork, &pubkeys[pubkey], AccountInfo::default(), &mut reclaims);
                 reclaims.clear();
             }
             fork = fork.checked_add(1).expect("fork overflow");

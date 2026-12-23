@@ -1,6 +1,6 @@
 use {
     super::{
-        DiskIndexValue, IndexValue, SlotList, SlotListItem,
+        DiskIndexValue, IndexValue, SlotListItem,
         bucket_map_holder::{Age, AtomicAge, BucketMapHolder},
     },
     crate::{account_info::AccountInfo, is_zero_lamport::IsZeroLamport},
@@ -19,30 +19,20 @@ use {
 /// Represents the value for an account key in the in-memory accounts index
 #[derive(Debug)]
 pub struct AccountMapEntry<T> {
-    /// list of slots in which this pubkey was updated
-    /// Note that 'clean' removes outdated entries (ie. older roots) from this slot_list
-    /// purge_slot() also removes non-rooted slots from this list
-    slot_list: RwLock<SlotList<T>>,
+    /// the newest version of the account: the slot it was stored in, and where
+    item: RwLock<SlotListItem<T>>,
     /// synchronization metadata for in-memory state since last flush to disk accounts index
     meta: AccountMapEntryMeta,
 }
 
 // Ensure the size of AccountMapEntry never changes unexpectedly
-const _: () = assert!(size_of::<AccountMapEntry<AccountInfo>>() == 48);
+const _: () = assert!(size_of::<AccountMapEntry<AccountInfo>>() == 40);
 
 impl<T: IndexValue> AccountMapEntry<T> {
-    pub fn new(slot_list: SlotList<T>, meta: AccountMapEntryMeta) -> Self {
+    pub fn new(item: SlotListItem<T>, meta: AccountMapEntryMeta) -> Self {
         Self {
-            slot_list: RwLock::new(slot_list),
+            item: RwLock::new(item),
             meta,
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn empty_for_tests() -> Self {
-        Self {
-            slot_list: RwLock::default(),
-            meta: AccountMapEntryMeta::default(),
         }
     }
 
@@ -80,65 +70,45 @@ impl<T: IndexValue> AccountMapEntry<T> {
         );
     }
 
-    /// Return length of the slot list
+    /// Acquire a read lock on the item
     ///
-    /// Do not call it while guard from any locking function (`slot_list_*lock`) is active.
-    pub fn slot_list_lock_read_len(&self) -> usize {
-        self.slot_list.read().unwrap().len()
+    /// Do not call any locking function (`read_item`, `write_item`) on the same `AccountMapEntry`
+    /// until the guard they return is dropped.
+    pub fn read_item(&self) -> ItemReadGuard<'_, T> {
+        ItemReadGuard(self.item.read().unwrap())
     }
 
-    /// Acquire a read lock on the slot list and return accessor for interpreting its representation
+    /// Acquire a write lock on the item
     ///
-    /// Do not call any locking function (`slot_list_*lock*`) on the same `AccountMapEntry` until accessor
-    /// they return is dropped.
-    pub fn slot_list_read_lock(&self) -> SlotListReadGuard<'_, T> {
-        SlotListReadGuard(self.slot_list.read().unwrap())
-    }
-
-    /// Acquire a write lock on the slot list and return accessor for modifying it
-    ///
-    /// Do not call any locking function (`slot_list_*lock*`) on the same `AccountMapEntry` until accessor
-    /// they return is dropped.
-    pub fn slot_list_write_lock(&self) -> SlotListWriteGuard<'_, T> {
-        SlotListWriteGuard(self.slot_list.write().unwrap())
+    /// Do not call any locking function (`read_item`, `write_item`) on the same `AccountMapEntry`
+    /// until the guard they return is dropped.
+    pub fn write_item(&self) -> ItemWriteGuard<'_, T> {
+        ItemWriteGuard(self.item.write().unwrap())
     }
 }
 
-/// Holds slot list lock for reading and provides read access to its contents.
+/// Holds the item lock for reading and provides read access to it.
 #[derive(Debug)]
-pub struct SlotListReadGuard<'a, T>(RwLockReadGuard<'a, SlotList<T>>);
+pub struct ItemReadGuard<'a, T>(RwLockReadGuard<'a, SlotListItem<T>>);
 
-impl<T> Deref for SlotListReadGuard<'_, T> {
-    type Target = [SlotListItem<T>];
+impl<T> Deref for ItemReadGuard<'_, T> {
+    type Target = SlotListItem<T>;
 
     fn deref(&self) -> &Self::Target {
-        self.0.as_slice()
+        &self.0
     }
 }
 
-impl<T> SlotListReadGuard<'_, T> {
-    /// Returns the item at `index`, borrowed from this lock
-    pub fn locked_item(&self, index: usize) -> LockedSlotListItem<'_, T> {
-        LockedSlotListItem(&self.0[index])
-    }
-
-    /// Returns the items, borrowed from this lock
-    pub fn locked_items(&self) -> impl Iterator<Item = LockedSlotListItem<'_, T>> {
-        self.0.iter().map(LockedSlotListItem)
-    }
-
-    #[cfg(test)]
-    pub fn clone_list(&self) -> SlotList<T>
-    where
-        T: Copy,
-    {
-        self.0.iter().copied().collect()
+impl<T> ItemReadGuard<'_, T> {
+    /// Returns the item, borrowed from this lock
+    pub fn locked_item(&self) -> LockedSlotListItem<'_, T> {
+        LockedSlotListItem(&self.0)
     }
 }
 
-/// A slot list item borrowed from its entry's slot list read lock
+/// An index item borrowed from its entry's read lock
 ///
-/// Only a `SlotListReadGuard` makes one, so holding one proves the lock is held.
+/// Only an `ItemReadGuard` makes one, so holding one proves the lock is held.
 #[derive(Debug, Clone, Copy)]
 pub struct LockedSlotListItem<'a, T>(&'a SlotListItem<T>);
 
@@ -152,57 +122,21 @@ impl<T: Copy> LockedSlotListItem<'_, T> {
     }
 }
 
-/// Holds slot list lock for writing and provides mutable API translating changes to the slot list.
+/// Holds the item lock for writing and provides write access to it.
 #[derive(Debug)]
-pub struct SlotListWriteGuard<'a, T>(RwLockWriteGuard<'a, SlotList<T>>);
+pub struct ItemWriteGuard<'a, T>(RwLockWriteGuard<'a, SlotListItem<T>>);
 
-impl<T> SlotListWriteGuard<'_, T> {
-    /// Append element to the end of slot list
-    pub fn push(&mut self, item: SlotListItem<T>) {
-        self.0.push(item);
-    }
-
-    /// Retains only the elements specified by the predicate.
-    ///
-    /// Returns number of preserved elements (size of the slot list after processing).
-    pub fn retain_and_count<F>(&mut self, f: F) -> usize
-    where
-        F: FnMut(&mut SlotListItem<T>) -> bool,
-    {
-        self.0.retain(f);
-        self.0.len()
-    }
-
-    /// Clears the list, removing all elements.
-    pub fn clear(&mut self) {
-        self.0.clear();
-    }
-
-    #[cfg(test)]
-    pub fn assign(&mut self, value: impl IntoIterator<Item = SlotListItem<T>>) {
-        *self.0 = value.into_iter().collect();
-    }
-
-    #[cfg(test)]
-    pub fn clone_list(&self) -> SlotList<T>
-    where
-        T: Copy,
-    {
-        self.0.iter().copied().collect()
-    }
-}
-
-impl<T> Deref for SlotListWriteGuard<'_, T> {
-    type Target = [SlotListItem<T>];
+impl<T> Deref for ItemWriteGuard<'_, T> {
+    type Target = SlotListItem<T>;
 
     fn deref(&self) -> &Self::Target {
-        self.0.as_slice()
+        &self.0
     }
 }
 
-impl<T> DerefMut for SlotListWriteGuard<'_, T> {
+impl<T> DerefMut for ItemWriteGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.0.as_mut_slice()
+        &mut self.0
     }
 }
 
@@ -245,9 +179,7 @@ pub enum PreAllocatedAccountMapEntry<T: IndexValue> {
 impl<T: IndexValue> IsZeroLamport for PreAllocatedAccountMapEntry<T> {
     fn is_zero_lamport(&self) -> bool {
         match self {
-            PreAllocatedAccountMapEntry::Entry(entry) => {
-                entry.slot_list_read_lock()[0].1.is_zero_lamport()
-            }
+            PreAllocatedAccountMapEntry::Entry(entry) => entry.read_item().1.is_zero_lamport(),
             PreAllocatedAccountMapEntry::Raw(raw) => raw.1.is_zero_lamport(),
         }
     }
@@ -256,16 +188,14 @@ impl<T: IndexValue> IsZeroLamport for PreAllocatedAccountMapEntry<T> {
 impl<T: IndexValue> From<PreAllocatedAccountMapEntry<T>> for SlotListItem<T> {
     fn from(source: PreAllocatedAccountMapEntry<T>) -> SlotListItem<T> {
         match source {
-            PreAllocatedAccountMapEntry::Entry(entry) => entry.slot_list_read_lock()[0],
+            PreAllocatedAccountMapEntry::Entry(entry) => *entry.read_item(),
             PreAllocatedAccountMapEntry::Raw(raw) => raw,
         }
     }
 }
 
 impl<T: IndexValue> PreAllocatedAccountMapEntry<T> {
-    /// create an entry that is equivalent to this process:
-    /// 1. new empty (slot_list={})
-    /// 2. update(slot, account_info)
+    /// create an entry holding (slot, account_info)
     ///
     /// This code is called when the first entry [ie. (slot,account_info)] for a pubkey is inserted into the index.
     pub fn new<U: DiskIndexValue + From<T> + Into<T>>(
@@ -287,10 +217,7 @@ impl<T: IndexValue> PreAllocatedAccountMapEntry<T> {
         storage: &BucketMapHolder<T, U>,
     ) -> Box<AccountMapEntry<T>> {
         let meta = AccountMapEntryMeta::new_dirty(storage, false);
-        Box::new(AccountMapEntry::new(
-            SlotList::from([(slot, account_info)]),
-            meta,
-        ))
+        Box::new(AccountMapEntry::new((slot, account_info), meta))
     }
 
     pub fn into_account_map_entry<U: DiskIndexValue + From<T> + Into<T>>(

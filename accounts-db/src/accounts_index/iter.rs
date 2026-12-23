@@ -43,7 +43,7 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> Iterator
 #[cfg(test)]
 mod tests {
     use {
-        super::{super::UpsertReclaim, *},
+        super::*,
         crate::accounts_index::ReclaimsSlotList,
         std::iter,
     };
@@ -69,14 +69,7 @@ mod tests {
 
         // add a new entry to the index
         let mut gc = ReclaimsSlotList::new();
-        index.upsert(
-            0,
-            0,
-            &solana_pubkey::new_rand(),
-            true,
-            &mut gc,
-            UpsertReclaim::ReclaimOldSlots,
-        );
+        index.upsert(0, &solana_pubkey::new_rand(), true, &mut gc);
 
         // ensure the iterator remains exhausted
         assert!(iter.next().is_none());
@@ -101,14 +94,7 @@ mod tests {
             let slot = 0;
             let value = true;
             let mut gc = ReclaimsSlotList::new();
-            index.upsert(
-                slot,
-                slot,
-                pubkey,
-                value,
-                &mut gc,
-                UpsertReclaim::ReclaimOldSlots,
-            );
+            index.upsert(slot, pubkey, value, &mut gc);
         }
 
         let mut num_empty_bins = 0;
@@ -142,14 +128,7 @@ mod tests {
             let slot = 0;
             let value = true;
             let mut gc = ReclaimsSlotList::new();
-            index.upsert(
-                slot,
-                slot,
-                pubkey,
-                value,
-                &mut gc,
-                UpsertReclaim::ReclaimOldSlots,
-            );
+            index.upsert(slot, pubkey, value, &mut gc);
         }
 
         let mut num_empty_bins = 0;

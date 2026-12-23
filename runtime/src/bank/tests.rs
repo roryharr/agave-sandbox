@@ -272,8 +272,8 @@ fn new_executed_processing_result(
 }
 
 impl Bank {
-    fn clean_accounts_for_tests(&self) {
-        self.rc.accounts.accounts_db.clean_accounts_for_tests()
+    fn sweep_accounts_for_tests(&self) {
+        self.rc.accounts.accounts_db.sweep_accounts_for_tests()
     }
 }
 
@@ -744,7 +744,7 @@ fn test_purge_empty_accounts() {
         bank.squash();
         bank.force_flush_accounts_cache();
         let hash = bank.calculate_accounts_lt_hash_for_tests();
-        bank.clean_accounts_for_tests();
+        bank.sweep_accounts_for_tests();
         assert_eq!(bank.calculate_accounts_lt_hash_for_tests(), hash);
 
         let bank0 = new_from_parent_with_fork_next_slot(bank.clone(), bank_forks.as_ref());
@@ -767,7 +767,7 @@ fn test_purge_empty_accounts() {
 
         info!("bank0 purge");
         let hash = bank0.calculate_accounts_lt_hash_for_tests();
-        bank0.clean_accounts_for_tests();
+        bank0.sweep_accounts_for_tests();
         assert_eq!(bank0.calculate_accounts_lt_hash_for_tests(), hash);
 
         assert_eq!(
@@ -777,7 +777,7 @@ fn test_purge_empty_accounts() {
         assert_eq!(bank1.get_account(&keypair.pubkey()), None);
 
         info!("bank1 purge");
-        bank1.clean_accounts_for_tests();
+        bank1.sweep_accounts_for_tests();
 
         assert_eq!(
             bank0.get_account(&keypair.pubkey()).unwrap().lamports(),
@@ -809,7 +809,7 @@ fn test_purge_empty_accounts() {
         assert_eq!(bank0.get_account(&keypair.pubkey()), None);
         assert_eq!(bank1.get_account(&keypair.pubkey()), None);
 
-        bank1.clean_accounts_for_tests();
+        bank1.sweep_accounts_for_tests();
 
         assert!(bank1.verify_accounts(None));
     }
@@ -5694,7 +5694,7 @@ fn test_shrink_candidate_slots_cached() {
 
     // Clean accounts, which should add earlier slots to the shrink
     // candidate set
-    bank2.clean_accounts_for_tests();
+    bank2.sweep_accounts_for_tests();
 
     // Slots 0 and 1 should be candidates for shrinking, but slot 2
     // shouldn't because none of its accounts are outdated by a later
@@ -8303,7 +8303,7 @@ fn do_test_clean_dropped_unrooted_banks(freeze_bank1: FreezeBank1) {
 
     bank_forks.write().unwrap().remove(1);
     drop(bank1);
-    bank2.clean_accounts_for_tests();
+    bank2.sweep_accounts_for_tests();
 
     // key1, key4 and key5 are cleaned up; key3 is still alive in rooted slot 2
     assert!(!bank2.rc.accounts.accounts_db.contains(&key1.pubkey()));
@@ -10564,10 +10564,12 @@ where
     let account = AccountSharedData::new_with_data(1, vec![0; len1], &program);
     bank.store_account(&bob_pubkey, &account);
 
-    // Root and flush `slot` so bob's account is in storage and the index.
-    // This ensures when bob's account is closed (zero lamports) in the next slot that that version
-    // also reaches storage, rather than being skipped at flush.
-    add_root_and_flush_write_cache(&bank);
+    // Root and flush `slot`, and its parent before it, so bob's account is in storage and the
+    // index. This ensures when bob's account is closed (zero lamports) in the next slot that that
+    // version also reaches storage, rather than being skipped at flush.
+    bank.freeze();
+    bank.squash();
+    bank.force_flush_accounts_cache();
 
     // create the next bank where we will store a zero-lamport account to be cleaned
     let slot = bank.slot() + 1;
@@ -10587,7 +10589,7 @@ where
         )
         .unwrap();
 
-    // super fun time; callback chooses to .clean_accounts() or not
+    // super fun time; callback chooses to flush or not
     let slot = bank.slot() + 1;
     let bank = Bank::new_from_parent_with_bank_forks(bank_forks.as_ref(), bank, leader, slot);
     callback(&bank);
@@ -10627,7 +10629,7 @@ fn test_create_zero_lamport_with_clean() {
         bank.freeze();
         bank.squash();
         bank.force_flush_accounts_cache();
-        bank.clean_accounts();
+        bank.sweep_accounts();
     });
 }
 

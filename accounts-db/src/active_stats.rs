@@ -4,10 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// counters of different areas of a validator which could be active
 #[derive(Debug, Default)]
 pub struct ActiveStats {
-    clean: AtomicUsize,
-    clean_construct_candidates: AtomicUsize,
-    clean_scan_candidates: AtomicUsize,
-    clean_old_accounts: AtomicUsize,
+    sweep: AtomicUsize,
     squash_ancient: AtomicUsize,
     shrink: AtomicUsize,
     flush: AtomicUsize,
@@ -15,10 +12,7 @@ pub struct ActiveStats {
 
 #[derive(Debug, Copy, Clone)]
 pub enum ActiveStatItem {
-    Clean,
-    CleanConstructCandidates,
-    CleanScanCandidates,
-    CleanOldAccounts,
+    Sweep,
     Shrink,
     SquashAncient,
     Flush,
@@ -53,27 +47,14 @@ impl ActiveStats {
     /// update and log the change to the specified 'item'
     fn update_and_log(&self, item: ActiveStatItem, modify_stat: impl Fn(&AtomicUsize) -> usize) {
         let stat = match item {
-            ActiveStatItem::Clean => &self.clean,
-            ActiveStatItem::CleanConstructCandidates => &self.clean_construct_candidates,
-            ActiveStatItem::CleanScanCandidates => &self.clean_scan_candidates,
-            ActiveStatItem::CleanOldAccounts => &self.clean_old_accounts,
+            ActiveStatItem::Sweep => &self.sweep,
             ActiveStatItem::Shrink => &self.shrink,
             ActiveStatItem::SquashAncient => &self.squash_ancient,
             ActiveStatItem::Flush => &self.flush,
         };
         let value = modify_stat(stat);
         match item {
-            ActiveStatItem::Clean => datapoint_info!("accounts_db_active", ("clean", value, i64)),
-            ActiveStatItem::CleanConstructCandidates => datapoint_info!(
-                "accounts_db_active",
-                ("clean_construct_candidates", value, i64),
-            ),
-            ActiveStatItem::CleanScanCandidates => {
-                datapoint_info!("accounts_db_active", ("clean_scan_candidates", value, i64))
-            }
-            ActiveStatItem::CleanOldAccounts => {
-                datapoint_info!("accounts_db_active", ("clean_old_accounts", value, i64))
-            }
+            ActiveStatItem::Sweep => datapoint_info!("accounts_db_active", ("sweep", value, i64)),
             ActiveStatItem::SquashAncient => {
                 datapoint_info!("accounts_db_active", ("squash_ancient", value, i64))
             }

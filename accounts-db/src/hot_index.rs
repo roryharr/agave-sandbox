@@ -9,7 +9,7 @@ use {
     dashmap::DashMap,
     solana_clock::Slot,
     solana_pubkey::Pubkey,
-    std::sync::{Mutex, MutexGuard, RwLock},
+    std::sync::{Arc, Mutex, RwLock},
 };
 
 /// Where the newest version of an account is
@@ -35,31 +35,39 @@ pub(crate) struct HotEntry {
 
 pub(crate) type HotEntries = DashMap<Pubkey, HotEntry, ahash::RandomState>;
 
-#[derive(Debug)]
-struct SealedLayer {
-    /// The root this layer was sealed at
-    sealed_at: Slot,
-    entries: HotEntries,
-}
-
 #[derive(Debug, Default)]
-struct SealedLayers {
-    /// Oldest first
-    layers: Vec<SealedLayer>,
-    /// The full snapshot slot the layers hold every change since, if known
-    full_snapshot_slot: Option<Slot>,
-}
-
-/// Locks are taken in field order. Replay only takes `newly_sealed` and `active`, so it never
-/// waits on merging or copying the sealed layers for a snapshot.
-#[derive(Debug, Default)]
-pub(crate) struct HotIndex {
-    sealed: Mutex<SealedLayers>,
-    /// Layers sealed since `sealed` was last locked, oldest first, so sealing never waits on it
-    newly_sealed: Mutex<Vec<SealedLayer>>,
+struct Layers {
+    /// The sealed layers, with the root each was sealed at, oldest first
+    sealed: Vec<(Slot, Arc<HotEntries>)>,
     /// The changes since the newest seal. None until tracking starts, so nothing is tracked when
     /// no snapshots are taken.
-    active: RwLock<Option<HotEntries>>,
+    active: Option<Arc<HotEntries>>,
+}
+
+impl Layers {
+    /// Returns the layers, newest first
+    fn newest_first(&self) -> impl Iterator<Item = &Arc<HotEntries>> {
+        self.active
+            .iter()
+            .chain(self.sealed.iter().rev().map(|(_, entries)| entries))
+    }
+
+    fn num_sealed_at_or_before(&self, slot: Slot) -> usize {
+        self.sealed
+            .iter()
+            .take_while(|(sealed_at, _)| *sealed_at <= slot)
+            .count()
+    }
+}
+
+/// Locks are taken in field order. `layers` is only held briefly, so loads and replay never wait
+/// on flushing, shrinking or capturing a snapshot.
+#[derive(Debug, Default)]
+pub(crate) struct HotIndex {
+    /// The full snapshot slot the layers hold every change since, if known. Held while changing
+    /// existing entries (flush, shrink) or merging or removing layers, so those never overlap.
+    maintenance: Mutex<Option<Slot>>,
+    layers: RwLock<Layers>,
 }
 
 impl HotIndex {
@@ -70,8 +78,8 @@ impl HotIndex {
         slot: Slot,
         accounts: impl IntoIterator<Item = (Pubkey, bool)>,
     ) {
-        let active = self.active.read().unwrap();
-        let Some(active) = active.as_ref() else {
+        let layers = self.layers.read().unwrap();
+        let Some(active) = layers.active.as_ref() else {
             return;
         };
         for (pubkey, is_zero_lamport) in accounts {
@@ -84,25 +92,31 @@ impl HotIndex {
         }
     }
 
-    /// Calls `f` with every layer, newest first, while no layer can be sealed
-    fn with_layers<R>(&self, f: impl FnOnce(&mut dyn Iterator<Item = &HotEntries>) -> R) -> R {
-        let mut sealed = self.sealed.lock().unwrap();
-        let mut newly_sealed = self.newly_sealed.lock().unwrap();
-        sealed.layers.append(&mut newly_sealed);
-        let active = self.active.read().unwrap();
-        let mut layers = active
-            .iter()
-            .chain(sealed.layers.iter().rev().map(|layer| &layer.entries));
-        f(&mut layers)
+    /// Calls `f` with the newest entry for `pubkey`, if any layer has one, while its layer's
+    /// entry is locked
+    pub(crate) fn get_and_then<R>(
+        &self,
+        pubkey: &Pubkey,
+        f: impl FnOnce(&HotEntry) -> R,
+    ) -> Option<R> {
+        let layers = self.layers.read().unwrap();
+        layers
+            .newest_first()
+            .find_map(|layer| layer.get(pubkey))
+            .map(|entry| f(&entry))
     }
 
-    /// Locks the sealed layers, including the newly sealed ones
-    fn lock_sealed(&self) -> MutexGuard<'_, SealedLayers> {
-        let mut sealed = self.sealed.lock().unwrap();
-        sealed
+    /// Calls `f` with every layer, newest first, while no other caller changes existing entries
+    fn with_layers<R>(&self, f: impl FnOnce(&[Arc<HotEntries>]) -> R) -> R {
+        let _maintenance = self.maintenance.lock().unwrap();
+        let layers: Vec<_> = self
             .layers
-            .append(&mut self.newly_sealed.lock().unwrap());
-        sealed
+            .read()
+            .unwrap()
+            .newest_first()
+            .cloned()
+            .collect();
+        f(&layers)
     }
 
     /// Records that the cached versions at `slot` of `accounts` were flushed to storage
@@ -112,12 +126,11 @@ impl HotIndex {
         accounts: impl IntoIterator<Item = (&'a Pubkey, AccountInfo)>,
     ) {
         self.with_layers(|layers| {
-            let layers: Vec<_> = layers.collect();
             if layers.is_empty() {
                 return;
             }
             for (pubkey, info) in accounts {
-                for layer in &layers {
+                for layer in layers {
                     if let Some(mut entry) = layer.get_mut(pubkey)
                         && entry.slot == slot
                     {
@@ -142,12 +155,11 @@ impl HotIndex {
         accounts: impl IntoIterator<Item = (Slot, &'a Pubkey, AccountInfo)>,
     ) {
         self.with_layers(|layers| {
-            let layers: Vec<_> = layers.collect();
             if layers.is_empty() {
                 return;
             }
             for (old_slot, pubkey, info) in accounts {
-                for layer in &layers {
+                for layer in layers {
                     if let Some(mut entry) = layer.get_mut(pubkey)
                         && let HotLocation::Stored { storage_slot, .. } = entry.location
                         && storage_slot == old_slot
@@ -170,94 +182,88 @@ impl HotIndex {
         full_snapshot_slot: Slot,
         entries: impl IntoIterator<Item = (Pubkey, HotEntry)>,
     ) {
-        let mut sealed = self.lock_sealed();
-        let mut active = self.active.write().unwrap();
+        let mut maintenance = self.maintenance.lock().unwrap();
+        let mut layers = self.layers.write().unwrap();
         assert!(
-            active.is_none() && sealed.layers.is_empty(),
+            layers.active.is_none() && layers.sealed.is_empty(),
             "hot index is already tracking"
         );
-        *active = Some(entries.into_iter().collect());
-        sealed.full_snapshot_slot = Some(full_snapshot_slot);
+        layers.active = Some(Arc::new(entries.into_iter().collect()));
+        *maintenance = Some(full_snapshot_slot);
     }
 
     /// Seals the active layer at root `slot`, which a snapshot was just requested for, and starts
     /// tracking if it hasn't yet
     pub(crate) fn seal(&self, slot: Slot) {
-        let mut newly_sealed = self.newly_sealed.lock().unwrap();
-        let mut active = self.active.write().unwrap();
-        if let Some(entries) = active.replace(HotEntries::default()) {
-            newly_sealed.push(SealedLayer {
-                sealed_at: slot,
-                entries,
-            });
+        let mut layers = self.layers.write().unwrap();
+        if let Some(entries) = layers.active.replace(Arc::default()) {
+            layers.sealed.push((slot, entries));
         }
     }
 
     /// Merges the layers sealed at or before `slot`, for an incremental snapshot at `slot`.
     ///
     /// Calls `f` with the full snapshot slot and the newest version of every account changed
-    /// since it, up to `slot`. Flushing and shrinking wait for `f`, but replay doesn't. Returns
-    /// None if the hot index doesn't hold every change since a full snapshot up to `slot`.
+    /// since it, up to `slot`. Flushing and shrinking wait for `f`, but replay and loads don't.
+    /// Returns None if the hot index doesn't hold every change since a full snapshot up to `slot`.
     pub(crate) fn merge_sealed<R>(
         &self,
         slot: Slot,
         f: impl FnOnce(Slot, &HotEntries) -> R,
     ) -> Option<R> {
-        let mut sealed = self.lock_sealed();
-        let num_sealed = Self::num_sealed_at_or_before(&sealed.layers, slot);
-        if num_sealed > 1 {
-            let mut merged = sealed
-                .layers
-                .drain(..num_sealed)
-                .collect::<Vec<_>>()
-                .into_iter();
-            let mut base = merged.next().unwrap();
-            for layer in merged {
-                // Newer layers come later, so their entries replace older ones
-                for (pubkey, entry) in layer.entries {
-                    base.entries.insert(pubkey, entry);
+        let maintenance = self.maintenance.lock().unwrap();
+        let to_merge: Vec<_> = {
+            let layers = self.layers.read().unwrap();
+            let num_sealed = layers.num_sealed_at_or_before(slot);
+            layers.sealed[..num_sealed].to_vec()
+        };
+        let (sealed_at, base) = to_merge.last().map(|(sealed_at, _)| *sealed_at).zip(
+            to_merge.first().map(|(_, base)| Arc::clone(base)),
+        )?;
+        if to_merge.len() > 1 {
+            // Merge into the oldest layer in place. Lookups see a merged entry only after its
+            // newer layer, which is still listed until the merge is done, so they are unaffected.
+            for (_, layer) in &to_merge[1..] {
+                for item in layer.iter() {
+                    base.insert(*item.key(), *item.value());
                 }
-                base.sealed_at = layer.sealed_at;
             }
-            sealed.layers.insert(0, base);
+            let mut layers = self.layers.write().unwrap();
+            layers
+                .sealed
+                .splice(..to_merge.len(), [(sealed_at, Arc::clone(&base))]);
         }
-        let full_snapshot_slot = sealed.full_snapshot_slot?;
-        let base = sealed.layers.first()?;
-        (base.sealed_at == slot).then(|| f(full_snapshot_slot, &base.entries))
+        let full_snapshot_slot = (*maintenance)?;
+        (sealed_at == slot).then(|| f(full_snapshot_slot, &base))
     }
 
     /// Drops the layers sealed at or before `slot`, which a full snapshot at `slot` now holds
     pub(crate) fn remove_sealed(&self, slot: Slot) {
-        let mut sealed = self.lock_sealed();
-        let num_sealed = Self::num_sealed_at_or_before(&sealed.layers, slot);
-        sealed.layers.drain(..num_sealed);
-        sealed.full_snapshot_slot = Some(slot);
-    }
-
-    fn num_sealed_at_or_before(layers: &[SealedLayer], slot: Slot) -> usize {
-        layers
-            .iter()
-            .take_while(|layer| layer.sealed_at <= slot)
-            .count()
+        let mut maintenance = self.maintenance.lock().unwrap();
+        let mut layers = self.layers.write().unwrap();
+        let num_sealed = layers.num_sealed_at_or_before(slot);
+        layers.sealed.drain(..num_sealed);
+        *maintenance = Some(slot);
     }
 
     /// Returns the number of entries in all layers, and the number of layers
     pub(crate) fn size(&self) -> (usize, usize) {
-        self.with_layers(|layers| {
-            layers.fold((0, 0), |(len, num_layers), layer| {
+        let layers = self.layers.read().unwrap();
+        layers
+            .newest_first()
+            .fold((0, 0), |(len, num_layers), layer| {
                 (len + layer.len(), num_layers + 1)
             })
-        })
     }
 
     /// Returns `pubkey`'s entry in each layer, oldest first
     #[cfg(test)]
     fn get(&self, pubkey: &Pubkey) -> Vec<HotEntry> {
-        let mut entries: Vec<_> = self.with_layers(|layers| {
-            layers
-                .filter_map(|layer| layer.get(pubkey).map(|entry| *entry))
-                .collect()
-        });
+        let layers = self.layers.read().unwrap();
+        let mut entries: Vec<_> = layers
+            .newest_first()
+            .filter_map(|layer| layer.get(pubkey).map(|entry| *entry))
+            .collect();
         entries.reverse();
         entries
     }

@@ -14,7 +14,6 @@ pub struct AccountsStats {
     pub stakes_cache_check_and_store_us: AtomicU64,
     pub create_store_count: AtomicU64,
     pub dropped_stores: AtomicU64,
-    pub handle_dead_keys_us: AtomicU64,
     pub purge_exact_us: AtomicU64,
     pub purge_exact_count: AtomicU64,
 }
@@ -282,13 +281,10 @@ impl FlushStats {
 pub struct CleanAccountsStats {
     pub purge_stats: PurgeStats,
 
-    // stats held here and reported by clean_accounts
-    pub clean_old_root_us: AtomicU64,
-    pub clean_old_root_reclaim_us: AtomicU64,
+    // stats held here and reported by sweep_accounts
     pub remove_dead_accounts_remove_us: AtomicU64,
     pub get_account_sizes_us: AtomicU64,
     pub slots_cleaned: AtomicU64,
-    pub num_accounts_removed_from_index: AtomicU64,
 }
 
 impl CleanAccountsStats {
@@ -304,7 +300,6 @@ pub struct ShrinkAncientStats {
     pub total_us: AtomicU64,
     pub select_slots_us: AtomicU64,
     pub slots_considered: AtomicU64,
-    pub shrinks_bounded_by_max_cleaned_root: AtomicU64,
     pub bytes_ancient_created: AtomicU64,
     pub bytes_from_smallest_storages: AtomicU64,
     pub bytes_from_newest_storages: AtomicU64,
@@ -684,12 +679,6 @@ impl ShrinkAncientStats {
                 self.slots_considered.swap(0, Ordering::Relaxed),
                 i64
             ),
-            (
-                "shrinks_bounded_by_max_cleaned_root",
-                self.shrinks_bounded_by_max_cleaned_root
-                    .swap(0, Ordering::Relaxed),
-                i64
-            ),
             ("total_us", self.total_us.swap(0, Ordering::Relaxed), i64),
             (
                 "select_slots_us",
@@ -758,6 +747,7 @@ pub struct LoadAccountsStats {
     pub num_loaded_from_write_cache: AtomicU64,
     pub num_loaded_from_read_cache: AtomicU64,
     pub num_loaded_from_index_storage: AtomicU64,
+    pub num_loaded_from_hot_index: AtomicU64,
 }
 
 impl LoadAccountsStats {
@@ -778,6 +768,11 @@ impl LoadAccountsStats {
                 "num_loaded_from_index_storage",
                 self.num_loaded_from_index_storage
                     .swap(0, Ordering::Relaxed),
+                i64
+            ),
+            (
+                "num_loaded_from_hot_index",
+                self.num_loaded_from_hot_index.swap(0, Ordering::Relaxed),
                 i64
             ),
         );
